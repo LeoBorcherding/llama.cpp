@@ -1420,9 +1420,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        // avoid using a host buffer when using mmap
+        // avoid using a host buffer when using mmap, except for MUL_MAT_ID expert weights: with
+        // -cmoe/-ncmoe those are uploaded to the GPU every ubatch, and an upload from the pageable
+        // mmap is slower than from pinned memory. LLAMA_MMAP_HOST_EXPERTS=0 restores the downgrade.
+        static const bool host_experts = [] {
+            const char * e = getenv("LLAMA_MMAP_HOST_EXPERTS");
+            return e == nullptr || atoi(e) != 0;
+        }();
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev) &&
+                !(host_experts && op == GGML_OP_MUL_MAT_ID)) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
