@@ -476,10 +476,23 @@ private:
     // smaller ubatches (e.g. generation) copy only the routed experts or use the MoE cache, with no staging or event work
     int64_t prefetch_min_batch = 256;
 
-    // host experts of these ubatches are copied whole ahead of their routing [GGML_SCHED_PREFETCH_EXPERTS=1], by default only the routed
-    // experts are copied once the routing is known: a prompt usually routes to far fewer than all experts, and where the host link is
+    // host experts of these ubatches are copied whole ahead of their routing [GGML_SCHED_PREFETCH_EXPERTS=1], or only the routed
+    // experts are copied once the routing is known [=0]: a prompt usually routes to far fewer than all experts, and where the host link is
     // slower than the compute (e.g. PCIe x4 to x16 with pageable mmap'ed weights) the extra bytes cost more than the overlap gains
+    // unset: the first large ubatches of the context time both modes and the faster one is kept (see prefetch_probe)
     bool prefetch_experts = false;
+
+    // value of prefetch_experts when the current graph was allocated: the scheduler plans the copies of the experts with it
+    bool prefetch_experts_graph = false;
+
+    // number of probe ubatches computed, -1 once the mode is fixed: the first one is not timed (it pages in the mmap'ed weights),
+    // the next four run off, on, on, off, so a prompt that slows down as it grows favors neither mode
+    int     prefetch_probe         = -1;
+    bool    prefetch_probe_experts = false;    // a graph copies host experts, else there is nothing to choose
+    int64_t prefetch_probe_us[2]   = { 0, 0 }; // [without, with]
+    int64_t prefetch_probe_n[2]    = { 0, 0 };
+
+    void prefetch_probe_end(int64_t n_tokens, int64_t t_us);
 
     // tokens of the ubatch whose graph the scheduler is allocating, read by sched_prefetch_mode
     int64_t prefetch_n_tokens = 0;

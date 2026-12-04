@@ -406,7 +406,9 @@ llama_context::llama_context(
         }
 
         const char * GGML_SCHED_PREFETCH_EXPERTS = getenv("GGML_SCHED_PREFETCH_EXPERTS");
-        prefetch_experts = GGML_SCHED_PREFETCH_EXPERTS != nullptr && atoi(GGML_SCHED_PREFETCH_EXPERTS) != 0;
+        // unset: timed on the first large ubatches (see prefetch_probe), the reserve plans for the larger copies
+        prefetch_probe   = GGML_SCHED_PREFETCH_EXPERTS == nullptr && prefetch_min_batch != INT64_MAX ? 0 : -1;
+        prefetch_experts = GGML_SCHED_PREFETCH_EXPERTS != nullptr ? atoi(GGML_SCHED_PREFETCH_EXPERTS) != 0 : prefetch_probe == 0;
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
@@ -1860,7 +1862,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // the copies of the experts are planned with the seed mode of the MoE cache (see sched_copy_all_experts)
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && moe_cache_seed_graph == moe_cache_seed) {
+    // while the prefetch of the experts is probed every graph is built, so both modes pay for it
+    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && moe_cache_seed_graph == moe_cache_seed &&
+            prefetch_experts_graph == prefetch_experts && prefetch_probe < 0) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -1892,6 +1896,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         gf_res_prev_active   = res;
         moe_cache_seed_graph = moe_cache_seed;
+        prefetch_experts_graph = prefetch_experts;
     }
 
     // set the input data for the input tensors
@@ -2422,10 +2427,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        const bool large      = ubatch.n_tokens > llama_moe_cache::n_small_max;
+        const bool last_large = large && n_tokens_all - n_tokens_prev - ubatch.n_tokens <= llama_moe_cache::n_small_max;
+
+        // see prefetch_probe: the ubatch that seeds the MoE cache is not a probe, it reads its ids first in both modes
+        const bool probe = prefetch_probe >= 0 && ubatch.n_tokens >= prefetch_min_batch && !(moe_cache && last_large);
+        int64_t t_probe_us = 0;
+        if (prefetch_probe >= 0) {
+            prefetch_experts = probe && (prefetch_probe == 0 || prefetch_probe == 2 || prefetch_probe == 3);
+        }
+        if (probe) {
+            ggml_backend_sched_synchronize(sched.get());
+            t_probe_us = ggml_time_us();
+        }
+
         // the MoE cache only serves batches of up to 32 tokens, the end of a prompt seeds it for the generation that follows
         if (moe_cache) {
-            const bool large      = ubatch.n_tokens > llama_moe_cache::n_small_max;
-            const bool last_large = large && n_tokens_all - n_tokens_prev - ubatch.n_tokens <= llama_moe_cache::n_small_max;
             moe_cache_seed_begin(ubatch, last_large, n_outputs);
             if (large) {
                 moe_cache->count_large_ubatch();
@@ -2436,6 +2453,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         if (moe_cache) {
             moe_cache_seed_end(ubatch, res ? n_outputs : -1);
+        }
+
+        if (probe && res) {
+            ggml_backend_sched_synchronize(sched.get());
+            prefetch_probe_end(ubatch.n_tokens, ggml_time_us() - t_probe_us);
         }
 
         if (!res) {
@@ -3258,16 +3280,45 @@ ggml_backend_sched_prefetch_mode llama_context::sched_prefetch_mode(const ggml_t
     // experts: the copy callback can copy them ahead only if it does not need the ids, which are computed by an earlier split
     for (int i = 0; i < ggml_graph_n_nodes(graph); i++) {
         const ggml_tensor * node = ggml_graph_node(graph, i);
-        if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] == dst && !lctx->sched_copy_all_experts(src, node->src[2])) {
-            return GGML_BACKEND_SCHED_PREFETCH_SYNC;
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] == dst) {
+            lctx->prefetch_probe_experts = true;
+            if (!lctx->sched_copy_all_experts(src, node->src[2])) {
+                return GGML_BACKEND_SCHED_PREFETCH_SYNC;
+            }
         }
     }
 
     return GGML_BACKEND_SCHED_PREFETCH_ASYNC;
 }
 
+void llama_context::prefetch_probe_end(int64_t n_tokens, int64_t t_us) {
+    if (prefetch_probe > 0) {
+        prefetch_probe_us[prefetch_experts] += t_us;
+        prefetch_probe_n [prefetch_experts] += n_tokens;
+    }
+    prefetch_probe++;
+    if (prefetch_probe_experts && prefetch_probe < 5) {
+        return;
+    }
+
+    // without host experts both modes are the same
+    prefetch_probe   = -1;
+    prefetch_experts = false;
+    if (!prefetch_probe_experts) {
+        return;
+    }
+
+    const double tps[2] = {
+        1e6*prefetch_probe_n[0]/std::max<int64_t>(1, prefetch_probe_us[0]),
+        1e6*prefetch_probe_n[1]/std::max<int64_t>(1, prefetch_probe_us[1]),
+    };
+    prefetch_experts = tps[1] > tps[0];
+    LLAMA_LOG_INFO("%s: host experts of large ubatches are copied %s: %.1f tokens/s whole ahead of the routing, %.1f tokens/s routed only (GGML_SCHED_PREFETCH_EXPERTS=0/1 forces a mode)\n",
+        __func__, prefetch_experts ? "whole ahead of the routing" : "routed only", tps[1], tps[0]);
+}
+
 bool llama_context::sched_copy_all_experts(const ggml_tensor * src, const ggml_tensor * ids) const {
-    // by default only the routed experts are copied (see prefetch_experts)
+    // only the routed experts are copied (see prefetch_experts)
     if (!prefetch_experts) {
         return false;
     }
@@ -3452,7 +3503,7 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
         moe_cache->clear_seed_counts();
     }
 
-    // a ubatch below the prefetch threshold, or any ubatch without GGML_SCHED_PREFETCH_EXPERTS, copies only its routed experts, so it seeds
+    // a ubatch below the prefetch threshold, or any ubatch run without prefetch_experts, copies only its routed experts, so it seeds
     // from its own ids (a stored routing could name unstaged experts)
     const bool prefetch = prefetch_experts && ubatch.n_tokens >= prefetch_min_batch;
 
