@@ -469,9 +469,20 @@ private:
 
     int64_t prefetch_min_batch = 256;
 
-    // copies the whole host experts ahead of the routing (GGML_SCHED_PREFETCH_EXPERTS=1), off by default: a prompt routes to far fewer than all experts,
-    // and on a slow host link (e.g. PCIe x4 with pageable mmap'ed weights) the extra bytes cost more than the overlap gains
-    bool prefetch_experts = false;
+    // copies the whole host experts ahead of the routing (GGML_SCHED_PREFETCH_EXPERTS=1) or only the routed ones (=0): a prompt routes to
+    // far fewer than all experts, and on a slow host link (e.g. PCIe x4 with pageable mmap'ed weights) the extra bytes cost more than the overlap gains.
+    // unset: the first large ubatches time both modes and keep the faster one
+    bool prefetch_experts       = false;
+    bool prefetch_experts_graph = false;
+
+    // probe ubatches computed, -1 once the mode is fixed: the first is not timed (it pages in mmap'ed weights), the next four run
+    // off, on, on, off, so a prompt that slows down as it grows favors neither mode
+    int     prefetch_probe         = -1;
+    bool    prefetch_probe_experts = false;
+    int64_t prefetch_probe_us[2]   = { 0, 0 };
+    int64_t prefetch_probe_n[2]    = { 0, 0 };
+
+    void prefetch_probe_end(int64_t n_tokens, int64_t t_us);
 
     int64_t prefetch_n_tokens = 0;
 
