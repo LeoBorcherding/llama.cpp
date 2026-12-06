@@ -10,6 +10,7 @@
 #include "speculative.h"
 #include "server-common.h"
 
+#include <cmath>
 #include <sstream>
 
 //
@@ -1666,7 +1667,13 @@ std::string server_task_result_metrics::to_metrics() {
         for (const auto & item : items) {
             prometheus << "# HELP llamacpp:" << item.name << " " << item.description << "\n"
                        << "# TYPE llamacpp:" << item.name << " " << type             << "\n"
-                       << "llamacpp:"        << item.name << " " << item.value       << "\n";
+                       << "llamacpp:"        << item.name << " ";
+            // whole counts print exactly: the stream's 6 digits turn the MoE byte and lookup totals into 1.43759e+11
+            if (item.value == std::floor(item.value) && std::fabs(item.value) < 9007199254740992.0) {
+                prometheus << (int64_t) item.value << "\n";
+            } else {
+                prometheus << item.value << "\n";
+            }
         }
     };
 
