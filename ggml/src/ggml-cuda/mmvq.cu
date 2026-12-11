@@ -1148,25 +1148,28 @@ static __global__ void mul_mat_vec_q_moe(
         }
     }
 
-    const uint32_t token_idx   = threadIdx.y;
-    const int      row0        = c_rows_per_block*blockIdx.x;
+    // n_expert_used > 0: each warp owns its own rows and runs them for every token, see below
+    const bool     dedup       = n_expert_used > 0;
+    const int      row0        = c_rows_per_block*(dedup ? blockIdx.x*blockDim.y + threadIdx.y : blockIdx.x);
     const int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
 
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
 
-    if (token_idx >= ncols_dst) {
+    if (dedup ? row0 >= (int) nrows_x : threadIdx.y >= ncols_dst) {
         return;
     }
 
     ggml_cuda_pdl_sync();
 
-    // n_expert_used > 0: blockIdx.y is a (token, slot) pair and only the first pair that picked an expert runs it,
-    // for every token and slot that picked it, so each expert's rows are read once per batch instead of once per token.
-    uint32_t slot_begin = channel_dst;
-    uint32_t slot_end   = channel_dst + 1;
-    int32_t  expert     = 0;
-    if (!shared_expert && n_expert_used > 0) {
+    // dedup: blockIdx.y is a (token, slot) pair and only the first pair that picked an expert runs it, for every
+    // token and slot that picked it, so each expert's rows are read once per batch instead of once per token.
+    const uint32_t token_begin = dedup ? 0 : threadIdx.y;
+    const uint32_t ntokens     = dedup ? ncols_dst : 1;
+    uint32_t       slot_begin  = channel_dst;
+    uint32_t       nslots      = 1;
+    int32_t        expert      = 0;
+    if (!shared_expert && dedup) {
         const uint32_t pair = blockIdx.y;
         expert = ids[pair % n_expert_used + (pair / n_expert_used)*ids_stride];
         for (uint32_t q = 0; q < pair; ++q) {
@@ -1175,12 +1178,14 @@ static __global__ void mul_mat_vec_q_moe(
             }
         }
         slot_begin = 0;
-        slot_end   = n_expert_used;
+        nslots     = n_expert_used;
     }
 
-    for (uint32_t slot = slot_begin; slot < slot_end; ++slot) {
-        const int32_t id = shared_expert ? 0 : ids[slot + token_idx * ids_stride];
-        if (!shared_expert && n_expert_used > 0 && id != expert) {
+    for (uint32_t it = 0; it < ntokens*nslots; ++it) {
+        const uint32_t token_idx = token_begin + it / nslots;
+        const uint32_t slot      = slot_begin  + it % nslots;
+        const int32_t  id        = shared_expert ? 0 : ids[slot + token_idx * ids_stride];
+        if (!shared_expert && dedup && id != expert) {
             continue;
         }
         if (id < 0) {
@@ -1583,8 +1588,9 @@ static void mul_mat_vec_q_moe_launch_rows(
         return env == nullptr || atoi(env) != 0;
     }();
     const uint32_t n_expert_used = dedup_env ? nchannels_dst : 0;
+    const int64_t  nblocks_x     = n_expert_used ? (nblocks_rows + ncols_dst - 1) / ncols_dst : nblocks_rows;
     const int64_t  nblocks_y     = n_expert_used ? int64_t(nchannels_dst)*ncols_dst : nchannels_dst;
-    const dim3 block_nums(nblocks_rows, nblocks_y + (fusion.shared_up != nullptr));
+    const dim3 block_nums(nblocks_x, nblocks_y + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
 
