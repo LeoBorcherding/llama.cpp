@@ -2288,10 +2288,10 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
-    // GGML_CUDA_MOE_DEDUP=0 restores one block row per slot, re-reading an expert for each token that picked it
+    // GGML_CUDA_MOE_DEDUP=1 opts in: no gain measured on NVIDIA (L2 already catches the re-reads), RDNA4 unmeasured
     static const bool moe_dedup_env = [] {
         const char * env = getenv("GGML_CUDA_MOE_DEDUP");
-        return env == nullptr || atoi(env) != 0;
+        return env != nullptr && atoi(env) != 0;
     }();
     ggml_cuda_pool_alloc<int32_t> moe_dedup(ctx.pool());
     if (ids && ncols_dst > 1 && nchannels_dst*ncols_dst <= MMVQ_MOE_DEDUP_PAIRS && moe_dedup_env) {
