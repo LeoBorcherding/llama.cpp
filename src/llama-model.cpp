@@ -1390,15 +1390,16 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
     if (!no_host) {
         bool skipped = false;
         for (const auto & dev : devices) {
-            // Vulkan_Host on an iGPU uses the same GTT pool as the device: CPU weights there can exhaust it (ErrorDeviceLost)
-            if (cpu_host_buffer == LLAMA_CPU_HOST_BUFFER_AUTO && llama_dev_is_vulkan_igpu(dev.dev)) {
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev.dev);
+            // all Vulkan devices share one Vulkan_Host, allocated on Vulkan device 0: on an iGPU it shares GTT with the device and CPU weights there can exhaust it (ErrorDeviceLost)
+            ggml_backend_dev_t host_dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+            if (cpu_host_buffer == LLAMA_CPU_HOST_BUFFER_AUTO && host_dev != nullptr && llama_dev_is_vulkan_igpu(host_dev)) {
                 if (!skipped) {
-                    LLAMA_LOG_INFO("%s: not storing CPU weights in the host buffer of Vulkan iGPU %s, repacked weights are not offloaded to it for large batches or used by the MoE cache (use --cpu-host-buffer on to change this)\n", __func__, ggml_backend_dev_name(dev.dev));
+                    LLAMA_LOG_INFO("%s: not storing CPU weights in the host buffer of Vulkan iGPU %s, repacked weights are not offloaded to the GPU for large batches or used by the MoE cache (use --cpu-host-buffer on to change this)\n", __func__, ggml_backend_dev_name(host_dev));
                     skipped = true;
                 }
                 continue;
             }
-            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev.dev);
             if (buft) {
                 buft_list.emplace_back(dev.dev, buft);
                 break;
