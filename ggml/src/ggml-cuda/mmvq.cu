@@ -312,7 +312,9 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     // AMD
     if (GGML_CUDA_CC_IS_AMD(cc)) {
         if (GGML_CUDA_CC_IS_RDNA4(cc)) {
-            return get_mmvq_mmid_max_batch_rdna4(type);
+            // PROBE: GGML_HIP_MMID_PROBE_MAX=N overrides the table (device side compiled for 8)
+            static const int probe = [] { const char * e = getenv("GGML_HIP_MMID_PROBE_MAX"); return e ? atoi(e) : 0; }();
+            return probe > 0 ? probe : get_mmvq_mmid_max_batch_rdna4(type);
         }
         if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
             return get_mmvq_mmid_max_batch_rdna3(type);
@@ -482,7 +484,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
 template <ggml_type type>
 static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #if defined(RDNA4)
-    return get_mmvq_mmid_max_batch_rdna4(type);
+    return MMVQ_MAX_BATCH_SIZE; // PROBE
 #elif defined(RDNA3) || defined(RDNA4_M)
     return get_mmvq_mmid_max_batch_rdna3(type);
 #elif defined(RDNA2) || defined(RDNA1)
