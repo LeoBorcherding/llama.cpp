@@ -787,7 +787,7 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
     ggml_backend_sched_set_prefetch_callback(sched.get(), sched_prefetch_mode, this);
     // with the MoE cache a memory measurement counts the staging (see sched_reserve), the cache sizing leaves room for it
-    if (moe_cache) {
+    if (moe_cache && getenv("GGML_SCHED_PREFETCH_HEADROOM_MIB") == nullptr) {
         ggml_backend_sched_set_prefetch_headroom(sched.get(), 0);
     }
 
@@ -1866,7 +1866,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the copies of the experts are planned with the seed mode of the MoE cache (see sched_copy_all_experts)
     // a probe ubatch always builds its graph, so both modes pay for it
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && moe_cache_seed_graph == moe_cache_seed &&
+    // the seed mode changes the copy plan only when the experts may be copied whole
+    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && (moe_cache_seed_graph == moe_cache_seed || !prefetch_experts) &&
             prefetch_experts_graph == prefetch_experts && !prefetch_probe_ubatch) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
@@ -4709,6 +4710,7 @@ void llama_context::opt_epoch_iter(
 
             moe_cache_ids.clear();
             auto * gf = model.build_graph(gparams);
+            prefetch_n_tokens = ubatch.n_tokens;
 
             struct ggml_context * ctx_compute_opt;
             {
