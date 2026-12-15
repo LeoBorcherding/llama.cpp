@@ -464,6 +464,7 @@ private:
     llama_seq_id moe_cache_seq     = -1;
     llama_pos    moe_cache_pos_next = -1;
 
+    bool moe_cache_seeds_own_ids(const llama_ubatch & ubatch, bool last_large, int64_t n_outputs_ub) const;
     void moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_large, int64_t n_outputs_ub);
     void moe_cache_seed_end(const llama_ubatch & ubatch, int64_t n_outputs_ub);
 

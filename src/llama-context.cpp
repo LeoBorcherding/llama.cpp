@@ -2441,8 +2441,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const bool large      = ubatch.n_tokens > llama_moe_cache::n_small_max;
         const bool last_large = large && n_tokens_all - n_tokens_prev - ubatch.n_tokens <= llama_moe_cache::n_small_max;
 
-        // see prefetch_probe: the ubatch that seeds the MoE cache is not a probe, it reads its ids first in both modes
-        const bool probe = prefetch_probe >= 0 && ubatch.n_tokens >= prefetch_min_batch && !(moe_cache && last_large);
+        // see prefetch_probe: a ubatch that seeds the MoE cache from its own ids copies only the routed experts in both modes, it is not a probe
+        const bool probe = prefetch_probe >= 0 && ubatch.n_tokens >= prefetch_min_batch &&
+            !(moe_cache && moe_cache_seeds_own_ids(ubatch, last_large, n_outputs));
         int64_t t_probe_us = 0;
         prefetch_probe_ubatch = probe;
         if (prefetch_probe >= 0) {
@@ -3537,6 +3538,15 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
+bool llama_context::moe_cache_seeds_own_ids(const llama_ubatch & ubatch, bool last_large, int64_t n_outputs_ub) const {
+    if (!moe_cache_seed_enabled || !last_large) {
+        return false;
+    }
+    // as in moe_cache_seed_begin with prefetch_experts on: without outputs it seeds from the routing of an earlier ubatch of the same prompt
+    const bool cont = ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq[0] == moe_cache_seq && ubatch.pos[0] == moe_cache_pos_next;
+    return n_outputs_ub != 0 || !cont || (moe_cache_ids.empty() && !moe_cache->has_seed_counts());
+}
+
 void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_large, int64_t n_outputs_ub) {
     const bool large = ubatch.n_tokens > llama_moe_cache::n_small_max;
     if (!moe_cache_seed_enabled) {
@@ -3574,7 +3584,8 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
 
     // the last large ubatch of the batch seeds the cache even without outputs: a caller may run the last prompt tokens as a separate small batch (e.g. server checkpoints)
     // with outputs or without an earlier routing it reads its own ids first; otherwise it seeds from the previous large ubatch, so its copies do not wait for its ids
-    moe_cache_record    = large && prefetch_experts && prefetch_min_batch != INT64_MAX;
+    // while the prefetch is probed every large ubatch records, so a probe copying the whole experts can seed like it would after one that did
+    moe_cache_record    = large && (prefetch_experts || prefetch_probe >= 0) && prefetch_min_batch != INT64_MAX;
     moe_cache_seed      = false;
     moe_cache_seed_prev = false;
     if (last_large) {
