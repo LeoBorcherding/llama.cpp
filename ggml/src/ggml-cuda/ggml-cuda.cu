@@ -454,6 +454,13 @@ static ggml_cuda_device_info ggml_cuda_init() {
                       id, prop.name, prop.gcnArchName, info.devices[id].cc & 0xffff,
                       device_vmm ? "yes" : "no", prop.warpSize,
                       device_vram_mib);
+        // Off by default: spin-wait on sync instead of yielding (GGML_HIP_SCHEDULE_SPIN=1).
+        if (ggml_cuda_env_flag("GGML_HIP_SCHEDULE_SPIN")) {
+            CUDA_CHECK(cudaSetDevice(physical_id));
+            const hipError_t err = hipSetDeviceFlags(hipDeviceScheduleSpin);
+            GGML_LOG_INFO("  Device %d: hipDeviceScheduleSpin %s\n", id, err == hipSuccess ? "set" : hipGetErrorString(err));
+            (void) hipGetLastError();
+        }
 #elif defined(GGML_USE_MUSA)
         info.devices[id].smpbo = prop.sharedMemPerBlockOptin;
         info.devices[id].cc = GGML_CUDA_CC_OFFSET_MTHREADS + prop.major * 0x100;
