@@ -479,6 +479,7 @@ private:
     // off, on, on, off, so a prompt that slows down as it grows favors neither mode
     int     prefetch_probe         = -1;
     bool    prefetch_probe_experts = false;
+    bool    prefetch_probe_ubatch  = false; // the current ubatch is a probe
     int64_t prefetch_probe_us[2]   = { 0, 0 };
     int64_t prefetch_probe_n[2]    = { 0, 0 };
 

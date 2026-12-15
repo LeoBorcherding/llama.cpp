@@ -1865,9 +1865,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // the copies of the experts are planned with the seed mode of the MoE cache (see sched_copy_all_experts)
-    // while the prefetch of the experts is probed every graph is built, so both modes pay for it
+    // a probe ubatch always builds its graph, so both modes pay for it
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && moe_cache_seed_graph == moe_cache_seed &&
-            prefetch_experts_graph == prefetch_experts && prefetch_probe < 0) {
+            prefetch_experts_graph == prefetch_experts && !prefetch_probe_ubatch) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -2444,6 +2444,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // see prefetch_probe: the ubatch that seeds the MoE cache is not a probe, it reads its ids first in both modes
         const bool probe = prefetch_probe >= 0 && ubatch.n_tokens >= prefetch_min_batch && !(moe_cache && last_large);
         int64_t t_probe_us = 0;
+        prefetch_probe_ubatch = probe;
         if (prefetch_probe >= 0) {
             prefetch_experts = probe && (prefetch_probe == 0 || prefetch_probe == 2 || prefetch_probe == 3);
         }
@@ -2466,6 +2467,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             moe_cache_seed_end(ubatch, res ? n_outputs : -1);
         }
 
+        prefetch_probe_ubatch = false;
         if (probe && res) {
             ggml_backend_sched_synchronize(sched.get());
             prefetch_probe_end(ubatch.n_tokens, ggml_time_us() - t_probe_us);
