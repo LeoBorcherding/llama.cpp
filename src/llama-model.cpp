@@ -1353,8 +1353,17 @@ llm_ffn_op_type llm_ffn_op_type_from_string(const std::string & name, llm_ffn_op
     return fallback;
 }
 
+static bool llama_dev_is_vulkan_igpu(ggml_backend_dev_t dev) {
+    if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        return false;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    const char * reg_name = reg ? ggml_backend_reg_name(reg) : nullptr;
+    return reg_name != nullptr && strcmp(reg_name, "Vulkan") == 0;
+}
+
 // CPU: ACCEL -> GPU host -> CPU extra -> CPU
-static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices, bool use_extra_bufts, bool no_host) {
+static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices, bool use_extra_bufts, bool no_host, llama_cpu_host_buffer cpu_host_buffer) {
     buft_list_t buft_list;
 
     // add ACCEL buffer types
@@ -1375,9 +1384,22 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
     // generally, this will be done using the first device in the list
     // a better approach would be to handle this on a weight-by-weight basis using the offload_op
     // function of the device to determine if it would benefit from being stored in a host buffer
+    if (no_host && cpu_host_buffer == LLAMA_CPU_HOST_BUFFER_ON) {
+        LLAMA_LOG_WARN("%s: no_host is set, cpu_host_buffer = on is ignored\n", __func__);
+    }
     if (!no_host) {
+        bool skipped = false;
         for (const auto & dev : devices) {
             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev.dev);
+            // all Vulkan devices share one Vulkan_Host, allocated on Vulkan device 0: on an iGPU it shares GTT with the device and CPU weights there can exhaust it (ErrorDeviceLost)
+            ggml_backend_dev_t host_dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+            if (cpu_host_buffer == LLAMA_CPU_HOST_BUFFER_AUTO && host_dev != nullptr && llama_dev_is_vulkan_igpu(host_dev)) {
+                if (!skipped) {
+                    LLAMA_LOG_INFO("%s: not storing CPU weights in the host buffer of Vulkan iGPU %s, repacked weights are not offloaded to the GPU for large batches or used by the MoE cache (use --cpu-host-buffer on to change this)\n", __func__, ggml_backend_dev_name(host_dev));
+                    skipped = true;
+                }
+                continue;
+            }
             if (buft) {
                 buft_list.emplace_back(dev.dev, buft);
                 break;
@@ -1900,7 +1922,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         __func__, load_mode_name);
 
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host, params.cpu_host_buffer);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
@@ -3722,6 +3744,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.cpu_host_buffer             =*/ LLAMA_CPU_HOST_BUFFER_AUTO,
     };
 
     return result;
