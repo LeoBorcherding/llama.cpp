@@ -1390,14 +1390,10 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
     if (!no_host) {
         bool skipped = false;
         for (const auto & dev : devices) {
-            // on Vulkan iGPUs the host buffer type (Vulkan_Host) allocates from the same GTT pool as the
-            // device-local allocations: CPU-assigned weights stored there can exhaust GTT and lose the device
-            // (vk::Queue::submit: ErrorDeviceLost), so keep them in the CPU (or CPU_REPACK) buffer types
+            // Vulkan_Host on an iGPU uses the same GTT pool as the device: CPU weights there can exhaust it (ErrorDeviceLost)
             if (cpu_host_buffer == LLAMA_CPU_HOST_BUFFER_AUTO && llama_dev_is_vulkan_igpu(dev.dev)) {
                 if (!skipped) {
-                    LLAMA_LOG_INFO("%s: not storing CPU weights in the host buffer of Vulkan iGPU %s: they are not offloaded "
-                        "to it for large batches and the MoE cache cannot use them (use --cpu-host-buffer on to change this)\n",
-                        __func__, ggml_backend_dev_name(dev.dev));
+                    LLAMA_LOG_INFO("%s: not storing CPU weights in the host buffer of Vulkan iGPU %s, repacked weights are not offloaded to it for large batches or used by the MoE cache (use --cpu-host-buffer on to change this)\n", __func__, ggml_backend_dev_name(dev.dev));
                     skipped = true;
                 }
                 continue;
