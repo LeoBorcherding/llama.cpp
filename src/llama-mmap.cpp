@@ -786,8 +786,13 @@ struct llama_mmap::impl {
             LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
         }
 
+        // count only pages still mapped, so a range unmapped twice is not counted twice
+        size_t n_unmapped = 0;
         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
         for (const auto & frag : mapped_fragments) {
+            if (frag.first < last && first < frag.second) {
+                n_unmapped += std::min(frag.second, last) - std::max(frag.first, first);
+            }
             if (frag.first < first && frag.second > last) {
                 new_mapped_fragments.emplace_back(frag.first, first);
                 new_mapped_fragments.emplace_back(last, frag.second);
@@ -801,7 +806,7 @@ struct llama_mmap::impl {
             }
         }
         mapped_fragments = std::move(new_mapped_fragments);
-        return ok ? len : 0;
+        return ok ? n_unmapped : 0;
     }
 
     ~impl() {
