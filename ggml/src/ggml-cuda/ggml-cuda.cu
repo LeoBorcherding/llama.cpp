@@ -319,6 +319,19 @@ static ggml_cuda_device_info ggml_cuda_init() {
     }
     total_vram = 0;
 
+#if defined(GGML_USE_HIP)
+    // Busy-wait on stream/event syncs instead of yielding the host thread: shorter
+    // per-token gaps at the cost of one CPU core per waiting thread. Opt-in.
+    if (ggml_cuda_env_flag("GGML_HIP_SCHEDULE_SPIN")) {
+        for (int id = 0; id < info.physical_device_count; ++id) {
+            CUDA_CHECK(cudaSetDevice(id));
+            const hipError_t err = hipSetDeviceFlags(hipDeviceScheduleSpin);
+            GGML_LOG_INFO("  Device %d: hipDeviceScheduleSpin %s\n", id, err == hipSuccess ? "set" : hipGetErrorString(err));
+            (void) hipGetLastError();
+        }
+    }
+#endif // defined(GGML_USE_HIP)
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #if defined(_WIN32)
     // NVML is installed by the driver; its NVSMI directory is not added to PATH on Windows.
