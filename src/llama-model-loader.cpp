@@ -2164,12 +2164,11 @@ bool llama_model_loader::load_all_data(
                         return m.idx == r.idx && m.offs < last && first < m.offs + m.size;
                     });
                     if (first < last && !shared) {
-                        mappings.at(r.idx)->unmap_fragment(first, last);
-                        n_bytes += last - first;
+                        n_bytes += mappings.at(r.idx)->unmap_fragment(first, last);
                     }
                 }
                 if (n_bytes > 0) {
-                    LLAMA_LOG_INFO("%s: unmapped %.2f MiB of tensors copied to a device (LLAMA_MMAP_UNMAP_DEVICE=0 keeps them mapped)\n", __func__, n_bytes/1048576.0);
+                    LLAMA_LOG_INFO("%s: unmapped %.2f MiB of tensors copied out of the mapping (LLAMA_MMAP_UNMAP_DEVICE=0 keeps them mapped)\n", __func__, n_bytes/1048576.0);
                 }
             }
             device_ranges.clear();

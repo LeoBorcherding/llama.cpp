@@ -766,13 +766,13 @@ struct llama_mmap::impl {
         }
     }
 
-    void unmap_fragment(size_t first, size_t last) {
+    size_t unmap_fragment(size_t first, size_t last) {
         int page_size = sysconf(_SC_PAGESIZE);
         align_range(&first, &last, page_size);
         size_t len = last - first;
 
         if (len == 0) {
-            return;
+            return 0;
         }
 
         GGML_ASSERT(first % page_size == 0);
@@ -781,7 +781,8 @@ struct llama_mmap::impl {
 
         void * next_page_start = (uint8_t *) addr + first;
 
-        if (munmap(next_page_start, len)) {
+        const bool ok = munmap(next_page_start, len) == 0;
+        if (!ok) {
             LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
         }
 
@@ -800,6 +801,7 @@ struct llama_mmap::impl {
             }
         }
         mapped_fragments = std::move(new_mapped_fragments);
+        return ok ? len : 0;
     }
 
     ~impl() {
@@ -861,9 +863,10 @@ struct llama_mmap::impl {
         }
     }
 
-    void unmap_fragment(size_t first, size_t last) {
+    size_t unmap_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
+        return 0;
     }
 
     ~impl() {
@@ -890,7 +893,7 @@ struct llama_mmap::impl {
         throw std::runtime_error("mmap not supported");
     }
 
-    void unmap_fragment(size_t first, size_t last) {
+    size_t unmap_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
 
@@ -909,7 +912,7 @@ llama_mmap::~llama_mmap() = default;
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
-void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+size_t llama_mmap::unmap_fragment(size_t first, size_t last) { return pimpl->unmap_fragment(first, last); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
