@@ -22,7 +22,6 @@
 #include <map>
 #include <mutex>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -669,61 +668,8 @@ static std::vector<ggml_tensor *> llama_moe_cache_layer_biases(const llama_layer
 // memory the page cache of the model files can use: MemAvailable, or less under a cgroup memory limit, 0 if unknown
 static size_t llama_moe_cache_mem_available() {
 #if defined(__linux__)
-    size_t avail = 0;
-    {
-        std::ifstream f("/proc/meminfo");
-        std::string key;
-        size_t kib;
-        std::string unit;
-        while (f >> key >> kib) {
-            std::getline(f, unit);
-            if (key == "MemAvailable:") {
-                avail = kib*1024;
-                break;
-            }
-        }
-    }
-    std::string cg;
-    {
-        std::ifstream f("/proc/self/cgroup");
-        std::string line;
-        while (std::getline(f, line)) {
-            if (line.rfind("0::", 0) == 0) {
-                cg = line.substr(3);
-            }
-        }
-    }
-    auto read_file = [](const std::string & path) {
-        std::ifstream f(path);
-        std::stringstream ss;
-        ss << f.rdbuf();
-        return ss.str();
-    };
-    // the limits of the cgroup and of its parents, the file pages charged to them can be reclaimed
-    while (!cg.empty()) {
-        const std::string dir = "/sys/fs/cgroup" + cg;
-        const std::string max = read_file(dir + "/memory.max");
-        if (!max.empty() && max.rfind("max", 0) != 0) {
-            const size_t limit   = std::strtoull(max.c_str(), nullptr, 10);
-            const size_t current = std::strtoull(read_file(dir + "/memory.current").c_str(), nullptr, 10);
-            size_t file = 0;
-            std::istringstream stat(read_file(dir + "/memory.stat"));
-            std::string key;
-            size_t val;
-            while (stat >> key >> val) {
-                if (key == "file") {
-                    file = val;
-                    break;
-                }
-            }
-            const size_t used     = current > file ? current - file : 0;
-            const size_t cg_avail = limit > used ? limit - used : 0;
-            avail = avail == 0 ? cg_avail : std::min(avail, cg_avail);
-        }
-        const size_t pos = cg.find_last_of('/');
-        cg = pos == std::string::npos || pos == 0 ? "" : cg.substr(0, pos);
-    }
-    return avail;
+    // cgroup v1 and v2, the same estimate as the load mode decision
+    return (size_t) llama_moe_cache_available_memory_linux("");
 #elif defined(__APPLE__) && TARGET_OS_IOS
     // free pages, plus the file pages and purgeable pages that can be reclaimed
     vm_statistics64_data_t vm;
