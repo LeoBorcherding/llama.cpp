@@ -1121,6 +1121,46 @@ struct moe_cache_pins {
         return ptrs.empty();
     }
 
+    // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free
+    // on Windows WDDM, CUDA maps every registered range into each initialized GPU against the system-wide shared GPU memory limit (50-80% of RAM)
+    static size_t budget_left(const llama_model & model, ggml_backend_reg_t reg, size_t pinned) {
+        size_t ram_free;
+        size_t ram_total;
+        ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
+        const size_t margin = 4ull*1024*1024*1024;
+        size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
+#ifdef _WIN32
+        size_t n_dev = 0;
+        for (const auto & d : model.devices) {
+            if (ggml_backend_dev_backend_reg(d.dev) == reg) {
+                n_dev++;
+            }
+        }
+        if (n_dev > 1) {
+            budget /= n_dev;
+        }
+#endif
+        const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
+        return std::min(budget > pinned ? budget - pinned : 0, rem_free);
+    }
+
+    // host memory the device lookup registers counts against the same budget
+    static bool reserve(const llama_model & model, ggml_backend_reg_t reg, size_t size) {
+        table_t & tab = table();
+        std::lock_guard<std::mutex> lock(tab.mutex);
+        if (size > budget_left(model, reg, tab.total_bytes)) {
+            return false;
+        }
+        tab.total_bytes += size;
+        return true;
+    }
+
+    static void unreserve(size_t size) {
+        table_t & tab = table();
+        std::lock_guard<std::mutex> lock(tab.mutex);
+        tab.total_bytes -= size;
+    }
+
     // with -lm auto (unless --no-host), page-lock the mmap'd data of these weights in place for faster uploads, up to half of the RAM minus 4 GiB (divided among GPUs on Windows)
     // returns the bytes newly pinned by this call
     size_t pin(const llama_model & model, ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights, const std::vector<llama_model::mapping> & mappings) {
@@ -1172,26 +1212,7 @@ struct moe_cache_pins {
             return 0;
         }
 
-        // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free
-        // on Windows WDDM, CUDA maps every registered range into each initialized GPU against the system-wide shared GPU memory limit (50-80% of RAM)
-        size_t ram_free;
-        size_t ram_total;
-        ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
-        const size_t margin = 4ull*1024*1024*1024;
-        size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
-#ifdef _WIN32
-        size_t n_dev = 0;
-        for (const auto & d : model.devices) {
-            if (ggml_backend_dev_backend_reg(d.dev) == reg) {
-                n_dev++;
-            }
-        }
-        if (n_dev > 1) {
-            budget /= n_dev;
-        }
-#endif
-        const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
-        const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
+        const size_t rem = budget_left(model, reg, tab.total_bytes);
 
         // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
         // a copy that starts outside, e.g. of the scales stored next to a weight, stays a pageable copy
@@ -1401,6 +1422,7 @@ struct llama_moe_cache::impl {
     bool device_lookup = false;
     bool device_lookup_forced = false; // LLAMA_MOE_CACHE_DEVICE=1: also for pools below LLAMA_MOE_CACHE_DEVICE_MIN_TOKENS tokens
     std::vector<std::pair<void (*)(void *), void *>> mapped;
+    size_t mapped_reserved = 0; // pin budget taken by the host buffers registered for the device lookup
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used_max()), no_alloc(no_alloc), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
@@ -1997,6 +2019,9 @@ struct llama_moe_cache::impl {
         for (const auto & [unmap, buf] : mapped) {
             unmap(buf);
         }
+        if (mapped_reserved > 0) {
+            moe_cache_pins::unreserve(mapped_reserved);
+        }
         if (trace != nullptr) {
             fclose(trace);
         }
@@ -2067,6 +2092,7 @@ struct llama_moe_cache::impl {
 
         // device pointer of each mapped host buffer, per device (the device address of a host buffer may differ between devices)
         std::map<std::pair<ggml_backend_dev_t, ggml_backend_buffer_t>, uint8_t *> dev_base;
+        std::set<ggml_backend_buffer_t> reserved;
 
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
@@ -2093,6 +2119,27 @@ struct llama_moe_cache::impl {
             }
             auto host_map   = (host_map_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_map");
             auto host_unmap = (host_unmap_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_unmap");
+
+            // host buffers that are not pinned yet are registered whole: -lm mmap and --no-host keep them pageable, others must fit the pin budget
+            std::set<ggml_backend_buffer_t> unpinned;
+            size_t need = 0;
+            for (int32_t il : g.layers) {
+                for (const ggml_tensor * t : layers[il].experts) {
+                    if (ggml_backend_buffer_get_type(t->buffer) != ggml_backend_dev_host_buffer_type(dev) && !reserved.count(t->buffer) && unpinned.insert(t->buffer).second) {
+                        need += ggml_backend_buffer_get_size(t->buffer);
+                    }
+                }
+            }
+            if (need > 0 && (model.load_mode() != LLAMA_LOAD_MODE_AUTO || model.no_host())) {
+                LLAMA_LOG_INFO("%s: %s: -lm mmap and --no-host keep the host experts pageable, the MoE cache uses host lookups for %zu layers\n",
+                    __func__, ggml_backend_name(backend), g.layers.size());
+                continue;
+            }
+            if (need > 0 && !moe_cache_pins::reserve(model, reg, need)) {
+                LLAMA_LOG_INFO("%s: %s: %.0f MiB of host experts do not fit in the pin budget, the MoE cache uses host lookups for %zu layers\n",
+                    __func__, ggml_backend_name(backend), need/1048576.0, g.layers.size());
+                continue;
+            }
 
             std::vector<std::vector<const void *>> host_dev;
             auto map_group = [&]() -> bool {
@@ -2138,10 +2185,15 @@ struct llama_moe_cache::impl {
                 ok = map_group();
             }
             if (!ok) {
+                if (need > 0) {
+                    moe_cache_pins::unreserve(need);
+                }
                 LLAMA_LOG_WARN("%s: %s cannot map the host experts (pageable or memory-mapped), the MoE cache uses host lookups for %zu layers\n",
                     __func__, ggml_backend_name(backend), g.layers.size());
                 continue;
             }
+            mapped_reserved += need;
+            reserved.insert(unpinned.begin(), unpinned.end());
             for (size_t i = 0; i < g.layers.size(); ++i) {
                 layers[g.layers[i]].host_dev = std::move(host_dev[i]);
             }
