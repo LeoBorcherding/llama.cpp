@@ -17254,6 +17254,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // PROBE: same crossover on real expert shapes (n_mats, n_used, m, k): 30B-A3B, 35B-A3B, gpt-oss-20b, 235B-A22B, up and down
+    for (auto [n_mats, n_used, m, k] : std::vector<std::array<int, 4>>{{128, 8, 768, 2048}, {128, 8, 2048, 768}, {256, 8, 512, 2048}, {256, 8, 2048, 512},
+                                                                     {32, 4, 2880, 2880}, {128, 8, 1536, 4096}, {128, 8, 4096, 1536}}) {
+        for (int bs = 3; bs <= 8; ++bs) {
+            for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                                     GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS, GGML_TYPE_MXFP4}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, n_used, false, m, bs, k));
+            }
+        }
+    }
+
     // qwen3-30b-a3b
     for (int bs : {1, 4, 8, 32, 64, 128, 256, 512}) {
         for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4}) {
