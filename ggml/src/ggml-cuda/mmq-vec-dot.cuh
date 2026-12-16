@@ -166,9 +166,14 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
         const int k0 = k00 + k01;
 
         tile_A A[ntx];
+        float  dA[ntx][tile_C::ne]; // x scales don't depend on j0: read them from shared memory once
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                dA[n][l] = x_df[(i0 + n*tile_A::I + tile_C::get_i(l))*sram_stride + k0/QI8_0];
+            }
         }
 
 #pragma unroll
@@ -191,9 +196,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_A::I + tile_C::get_i(l);
-                    const float dA = x_df[i*sram_stride + k0/QI8_0];
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA*dB;
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l]*dB;
                 }
             }
         }
@@ -335,9 +338,14 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const int k0 = k00 + k01;
 
         tile_A A[ntx];
+        float2 dmA[ntx][tile_C::ne]; // x scales don't depend on j0: read them from shared memory once
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                dmA[n][l] = __half22float2(x_dm[(i0 + n*tile_A::I + tile_C::get_i(l))*sram_stride + k0/QI8_1]);
+            }
         }
 
 #pragma unroll
@@ -355,10 +363,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_A::I + tile_C::get_i(l);
-                    float2 dmA = __half22float2(x_dm[i*sram_stride + k0/QI8_1]);
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA.x*dsB.x*C.x[l];
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA.y*dsB.y;
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA[n][l].x*dsB.x*C.x[l];
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA[n][l].y*dsB.y;
                 }
             }
         }
@@ -1033,9 +1039,17 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const int k0 = k00 + k01;
 
         tile_A A[ntx];
+        int    scA[ntx][tile_C::ne]; // x scales don't depend on j0: read them from shared memory once
+        float  dfA[ntx][tile_C::ne];
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                scA[n][l] = ((const int8_t *) (x_sc + i*sram_stride + k00/16))[k01/4];
+                dfA[n][l] = x_df[i*sram_stride];
+            }
         }
 
 #pragma unroll
@@ -1053,9 +1067,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_C::I + tile_C::get_i(l);
-                    const int8_t * sc = (const int8_t *) (x_sc + i*sram_stride + k00/16);
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * sc[k01/4] * x_df[i*sram_stride] * dB;
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * scA[n][l] * dfA[n][l] * dB;
                 }
             }
         }
