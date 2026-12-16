@@ -74,14 +74,14 @@ def build(bdir, targets=TARGETS):
 
 
 def set_header(args):
+    # ninja can't see a header that didn't exist at the last compile: always force mmvq.cu to rebuild
+    os.utime(SRC / "ggml/src/ggml-cuda/mmvq.cu")
     if args is None:
         HEADER.unlink(missing_ok=True)
     elif isinstance(args, str):
         shutil.copy(args, HEADER)
     else:
         sh([sys.executable, SRC / "scripts/mmvq-rdna4-tune/gen_header.py", *map(str, args)])
-    # ninja can't see a header that didn't exist at the last compile: force mmvq.cu to rebuild
-    os.utime(SRC / "ggml/src/ggml-cuda/mmvq.cu")
 
 
 def perf(bdir, tag, backend="ROCm0", exe_dir=False):
