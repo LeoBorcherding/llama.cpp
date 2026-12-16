@@ -82,8 +82,8 @@ def set_header(args):
         sh([sys.executable, SRC / "scripts/mmvq-rdna4-tune/gen_header.py", *map(str, args)])
 
 
-def perf(bdir, tag, backend="ROCm0"):
-    exe = ROOT / bdir / "bin" / "test-backend-ops.exe"
+def perf(bdir, tag, backend="ROCm0", exe_dir=False):
+    exe = ROOT / bdir / ("" if exe_dir else "bin") / "test-backend-ops.exe"
     for op in ("MUL_MAT", "MUL_MAT_ID"):
         extra = ["-p", PERF_P] if op == "MUL_MAT" else []
         sh([exe, "perf", "-o", op, "-b", backend, "--output", "csv", *extra],
@@ -109,23 +109,31 @@ def main():
         for b in ("build-hip", "build-pr", "build-vk"):
             log(f"build {b}: {'ok' if build(b) else 'FAILED'}")
     elif phase == "perf":
-        set_header(None)
-        build("build-hip", ["test-backend-ops"])
         perf("build-hip", "stock")
         perf("build-pr", "pr")
         if (ROOT / "build-vk/bin/test-backend-ops.exe").exists():
             perf("build-vk", "vk", backend="Vulkan0")
+    elif phase == "prebuild":
+        for c in sweep_configs():
+            tag = "cfg-" + "-".join(map(str, c))
+            if (ROOT / "bins" / tag / "test-backend-ops.exe").exists():
+                continue
+            set_header(c)
+            if build("build-hip", ["test-backend-ops"]):
+                shutil.copytree(ROOT / "build-hip/bin", ROOT / "bins" / tag, dirs_exist_ok=True)
+            else:
+                log(f"{tag}: build failed")
+        set_header(None)
+        build("build-hip", ["test-backend-ops"])
     elif phase == "sweep":
         for c in sweep_configs():
             tag = "cfg-" + "-".join(map(str, c))
             if (OUT / f"perf-{tag}-MUL_MAT_ID.csv").exists():
                 continue
-            set_header(c)
-            if not build("build-hip", ["test-backend-ops"]):
-                log(f"{tag}: build failed")
-                continue
-            perf("build-hip", tag)
-        set_header(None)
+            if (ROOT / "bins" / tag / "test-backend-ops.exe").exists():
+                perf(pathlib.Path("bins") / tag, tag, exe_dir=True)
+            else:
+                log(f"{tag}: no prebuilt binary, skipped")
     elif phase == "tuned":
         set_header(str(ROOT / "tuned.h"))
         build("build-hip")
