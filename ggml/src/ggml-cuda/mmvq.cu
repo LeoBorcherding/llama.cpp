@@ -11,6 +11,12 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
+// Sweep harness only: an optional header overrides the RDNA4 MMVQ table (0 = keep the default).
+#if __has_include("mmvq-rdna4-tune.h")
+#include "mmvq-rdna4-tune.h"
+#define GGML_MMVQ_RDNA4_TUNE 1
+#endif
+
 #include <algorithm>
 #include <cstdint>
 #include <type_traits>
@@ -553,6 +559,11 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         }
     }
     if (table_id == MMVQ_PARAMETERS_RDNA4) {
+#ifdef GGML_MMVQ_RDNA4_TUNE
+        if (mmvq_rdna4_tune_nwarps(type, ncols_dst) > 0) {
+            return mmvq_rdna4_tune_nwarps(type, ncols_dst);
+        }
+#endif
         // nwarps=8 benefits types with simple vec_dot on RDNA4 (ncols_dst=1).
         // Types with complex vec_dot (Q3_K, IQ2_*, IQ3_*) regress due to register
         // pressure and lookup table contention at higher thread counts.
@@ -683,6 +694,11 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 }
 
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+#ifdef GGML_MMVQ_RDNA4_TUNE
+    if (table_id == MMVQ_PARAMETERS_RDNA4 && !small_k && mmvq_rdna4_tune_rpb(type, ncols_dst) > 0) {
+        return mmvq_rdna4_tune_rpb(type, ncols_dst);
+    }
+#endif
     if (table_id == MMVQ_PARAMETERS_RDNA2) {
         switch (ncols_dst) { // tuned on Radeon RX 6600M (gfx1032)
             case 2:
