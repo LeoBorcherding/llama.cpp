@@ -1321,7 +1321,9 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     // K/V rows without a bias, e.g. the sparse attention layers of Qwen4: each sequence reads its own row list
     if constexpr (DKQ == 256 && DV == 256 && !use_logit_softcap) {
         if (dst->src[5] && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
-            if (use_gqa_opt && gqa_ratio % 8 == 0) {
+            if (use_gqa_opt && gqa_ratio % 16 == 0) {
+                launch_fattn_tile_switch_ncols1<DKQ, DV, 16, use_logit_softcap, type_K, type_V, false, true>(ctx, dst);
+            } else if (use_gqa_opt && gqa_ratio % 8 == 0) {
                 launch_fattn_tile_switch_ncols1<DKQ, DV,  8, use_logit_softcap, type_K, type_V, false, true>(ctx, dst);
             } else if (use_gqa_opt && gqa_ratio % 4 == 0) {
                 launch_fattn_tile_switch_ncols1<DKQ, DV,  4, use_logit_softcap, type_K, type_V, false, true>(ctx, dst);
