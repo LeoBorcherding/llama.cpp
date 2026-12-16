@@ -1208,6 +1208,17 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+// Weights the scheduler copies to the device on every ubatch (MUL_MAT_ID experts left on the host by
+// -cmoe/-ncmoe) cost one pinned copy at load, but each pageable upload costs a staging pass on every
+// ubatch, so they keep the device's host buffer type under mmap. LLAMA_MMAP_PIN_EXPERTS=0 turns it off.
+static bool llama_mmap_keeps_host_buft(ggml_op op) {
+    static const bool pin_experts = [] {
+        const char * v = getenv("LLAMA_MMAP_PIN_EXPERTS");
+        return v == nullptr || strcmp(v, "0") != 0;
+    }();
+    return pin_experts && op == GGML_OP_MUL_MAT_ID;
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -1361,9 +1372,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        // avoid using a host buffer when using mmap
+        // avoid using a host buffer when using mmap (see llama_mmap_keeps_host_buft for the exception)
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev) &&
+                !llama_mmap_keeps_host_buft(op)) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
@@ -1830,6 +1842,16 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                // a pinned host copy of an expert weight (see the mmap exception in load_all_data's
+                // buffer selection) no longer needs its mapped pages
+                if (use_mmap && !lazy.has(cur) && !check_tensors && !lmlocks &&
+                        ggml_backend_buffer_is_host(cur->buffer)) {
+                    auto * buft = ggml_backend_buffer_get_type(cur->buffer);
+                    auto * dev  = ggml_backend_buft_get_device(buft);
+                    if (dev && buft == ggml_backend_dev_host_buffer_type(dev)) {
+                        mapping->unmap_fragment(weight->offs, weight->offs + n_size);
+                    }
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
