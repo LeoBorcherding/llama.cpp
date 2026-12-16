@@ -1208,6 +1208,17 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+// Weights the scheduler copies to the device on every ubatch (MUL_MAT_ID experts left on the host by
+// -cmoe/-ncmoe) cost one pinned copy at load, but each pageable upload costs a staging pass on every
+// ubatch, so they keep the device's host buffer type under mmap. LLAMA_MMAP_PIN_EXPERTS=0 turns it off.
+static bool llama_mmap_keeps_host_buft(ggml_op op) {
+    static const bool pin_experts = [] {
+        const char * v = getenv("LLAMA_MMAP_PIN_EXPERTS");
+        return v == nullptr || strcmp(v, "0") != 0;
+    }();
+    return pin_experts && op == GGML_OP_MUL_MAT_ID;
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -1361,16 +1372,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        // avoid using a host buffer when using mmap, except for MUL_MAT_ID expert weights: with
-        // -cmoe/-ncmoe those are uploaded to the GPU every ubatch, and an upload from the pageable
-        // mmap is slower than from pinned memory. LLAMA_MMAP_HOST_EXPERTS=0 restores the downgrade.
-        static const bool host_experts = [] {
-            const char * e = getenv("LLAMA_MMAP_HOST_EXPERTS");
-            return e == nullptr || atoi(e) != 0;
-        }();
+        // avoid using a host buffer when using mmap (see llama_mmap_keeps_host_buft for the exception)
         auto * buft_dev = ggml_backend_buft_get_device(buft);
         if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev) &&
-                !(host_experts && op == GGML_OP_MUL_MAT_ID)) {
+                !llama_mmap_keeps_host_buft(op)) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
