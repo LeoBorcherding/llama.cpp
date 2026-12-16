@@ -419,7 +419,8 @@ static void common_params_fit_impl(
         const int64_t cache_min = 2*int64_t(min_size);
         int64_t cache = target - mem_base;
         cache -= cache % MiB;
-        int64_t cache_tested = cache;
+        int64_t cache_tested = 0;
+        int64_t host_used    = 0; // host buffers counted against the target on unified memory, once measured
         // host experts and the cache share RAM on an iGPU and on Apple Silicon Metal (which reports a GPU)
         bool unified = ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_IGPU;
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -438,7 +439,8 @@ static void common_params_fit_impl(
                 cparams->moe_cache_size = 0;
                 throw;
             }
-            const int64_t used      = int64_t(dmds[0].mb.total()) + (unified ? int64_t(dmds.back().mb.total()) : 0);
+            host_used = unified ? int64_t(dmds.back().mb.total()) : 0;
+            const int64_t used      = int64_t(dmds[0].mb.total()) + host_used;
             const int64_t overshoot = used - target;
             if (overshoot <= 0) {
                 // the cache caps itself at the host expert size, so this is a budget
@@ -454,8 +456,18 @@ static void common_params_fit_impl(
             }
         }
         cparams->moe_cache_size = 0;
-        LOG_INF("%s: moe cache auto: cache of %" PRId64 " MiB does not fit or is below the minimum of %" PRId64 " MiB, not using a MoE cache\n",
-            __func__, std::max<int64_t>(cache_tested, 0)/MiB, cache_min/MiB);
+        // what the smallest useful cache would need against the budget
+        const int64_t need = mem_base + host_used + cache_min;
+        if (cache_min <= 0) {
+            LOG_INF("%s: moe cache auto: no layer of this placement can use a MoE cache, not using a MoE cache\n", __func__);
+        } else if (need > target) {
+            LOG_INF("%s: moe cache auto: budget %" PRId64 " MiB, needed %" PRId64 " MiB (%" PRId64 " without a cache%s, minimum cache %" PRId64 "), "
+                "short by %" PRId64 " MiB, not using a MoE cache\n", __func__, target/MiB, need/MiB, (mem_base + host_used)/MiB,
+                host_used > 0 ? " incl. host experts in shared memory" : "", cache_min/MiB, (need - target)/MiB);
+        } else {
+            LOG_INF("%s: moe cache auto: budget %" PRId64 " MiB, a cache of %" PRId64 " MiB still did not fit after 4 measurements, not using a MoE cache\n",
+                __func__, target/MiB, cache_tested/MiB);
+        }
         return false;
     };
 
