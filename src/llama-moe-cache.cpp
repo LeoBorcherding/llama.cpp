@@ -1139,6 +1139,9 @@ struct moe_cache_pins {
         if (n_dev > 1) {
             budget /= n_dev;
         }
+#else
+        GGML_UNUSED(model);
+        GGML_UNUSED(reg);
 #endif
         const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
         return std::min(budget > pinned ? budget - pinned : 0, rem_free);
