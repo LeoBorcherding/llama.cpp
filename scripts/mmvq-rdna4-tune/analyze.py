@@ -1,4 +1,4 @@
-"""Read perf-*.csv from the sweep, pick the best RDNA4 (nwarps, rpb) per (type, ncols), write tuned.h + a report.
+"""Read perf-*.sql from the sweep, pick the best RDNA4 (nwarps, rpb) per (type, ncols), write tuned.h + a report.
 
 python analyze.py OUT_DIR [--min-gain 0.03]
 """
@@ -10,18 +10,23 @@ min_gain = float(sys.argv[sys.argv.index("--min-gain") + 1]) if "--min-gain" in 
 
 
 def load(path):
+    # test-backend-ops --output sql: the csv printer drops time_us
     rows = {}
     if not os.path.exists(path):
         return rows
+    ins = re.compile(r"INSERT INTO test_backend_ops \((.*?)\) VALUES \('(.*)'\);")
     with open(path, encoding="utf-8", errors="replace") as f:
-        lines = [l for l in f if l.startswith('"')]
-    for r in csv.DictReader(lines):
-        if r.get("test_mode") != "perf" or r.get("supported") not in ("1", "true"):
-            continue
-        try:
-            rows[r["op_params"]] = float(r["time_us"])
-        except (KeyError, ValueError):
-            pass
+        for line in f:
+            m = ins.match(line.strip())
+            if not m:
+                continue
+            r = dict(zip(m.group(1).split(", "), m.group(2).split("', '")))
+            if r.get("test_mode") != "perf" or r.get("supported") not in ("1", "true"):
+                continue
+            try:
+                rows[r["op_params"]] = float(r["time_us"])
+            except (KeyError, ValueError):
+                pass
     return rows
 
 
@@ -30,9 +35,9 @@ def parse(params):
     return d.get("type_a"), int(d.get("m", 0)), int(d.get("n", 0)), int(d.get("k", 0))
 
 
-tags = sorted({re.match(r"perf-(.+)-MUL_MAT\.csv", os.path.basename(p)).group(1)
-               for p in glob.glob(os.path.join(out, "perf-*-MUL_MAT.csv"))})
-mm = {t: load(os.path.join(out, f"perf-{t}-MUL_MAT.csv")) for t in tags}
+tags = sorted({re.match(r"perf-(.+)-MUL_MAT\.sql", os.path.basename(p)).group(1)
+               for p in glob.glob(os.path.join(out, "perf-*-MUL_MAT.sql"))})
+mm = {t: load(os.path.join(out, f"perf-{t}-MUL_MAT.sql")) for t in tags}
 stock = mm.get("stock", {})
 cfgs = {t: tuple(map(int, t[4:].split("-"))) for t in tags if t.startswith("cfg-")}
 

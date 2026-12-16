@@ -88,8 +88,8 @@ def perf(bdir, tag, backend="ROCm0", exe_dir=False):
     exe = ROOT / bdir / ("" if exe_dir else "bin") / "test-backend-ops.exe"
     for op in ("MUL_MAT", "MUL_MAT_ID"):
         extra = ["-p", PERF_P] if op == "MUL_MAT" else []
-        sh([exe, "perf", "-o", op, "-b", backend, "--output", "csv", *extra],
-           out=OUT / f"perf-{tag}-{op}.csv", check=False)
+        sh([exe, "perf", "-o", op, "-b", backend, "--output", "sql", *extra],
+           out=OUT / f"perf-{tag}-{op}.sql", check=False)
 
 
 def sweep_configs():
@@ -130,7 +130,7 @@ def main():
     elif phase == "sweep":
         for c in sweep_configs():
             tag = "cfg-" + "-".join(map(str, c))
-            if (OUT / f"perf-{tag}-MUL_MAT_ID.csv").exists():
+            if (OUT / f"perf-{tag}-MUL_MAT_ID.sql").exists():
                 continue
             if (ROOT / "bins" / tag / "test-backend-ops.exe").exists():
                 perf(pathlib.Path("bins") / tag, tag, exe_dir=True)
