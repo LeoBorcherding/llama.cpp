@@ -483,6 +483,14 @@ static void common_params_fit_impl(
 
     const size_t nd = devs.size(); // number of devices
 
+    // a lone --cpu-moe is the placement auto would choose; any other override would silently give no cache
+    const llama_model_tensor_buft_override * tbo_cli = mparams->tensor_buft_overrides;
+    const bool has_tbo_cli  = tbo_cli && tbo_cli[0].pattern;
+    const bool lone_cpu_moe = has_tbo_cli && !tbo_cli[1].pattern &&
+        strcmp(tbo_cli[0].pattern, LLM_FFN_EXPS_REGEX) == 0 && tbo_cli[0].buft == ggml_backend_cpu_buffer_type();
+    // kept as a user override even where auto then uses no cache, so the fit moves layers instead of aborting
+    const bool keep_cpu_moe = moe_cache_auto && lone_cpu_moe;
+
     if (moe_cache_auto && (hp_nex == 0 || nd != 1)) {
         LOG_WRN("%s: --moe-cache-mib auto needs a MoE model on a single GPU, not using a MoE cache\n", __func__);
         moe_cache_auto = false;
@@ -493,11 +501,7 @@ static void common_params_fit_impl(
             "(LLAMA_MOE_CACHE_AUTO_VULKAN=1 keeps it)\n", __func__);
         moe_cache_auto = false;
     }
-    // a lone --cpu-moe is the placement auto would choose; any other override would silently give no cache
-    const llama_model_tensor_buft_override * tbo_cli = mparams->tensor_buft_overrides;
-    const bool has_tbo_cli = tbo_cli && tbo_cli[0].pattern;
-    const bool user_cpu_moe = moe_cache_auto && has_tbo_cli && !tbo_cli[1].pattern &&
-        strcmp(tbo_cli[0].pattern, LLM_FFN_EXPS_REGEX) == 0 && tbo_cli[0].buft == ggml_backend_cpu_buffer_type();
+    const bool user_cpu_moe = moe_cache_auto && lone_cpu_moe;
     if (moe_cache_auto && has_tbo_cli && !user_cpu_moe) {
         LOG_WRN("%s: --moe-cache-mib auto places the tensors itself, drop -ot/--n-cpu-moe or give a size, not using a MoE cache\n", __func__);
         moe_cache_auto = false;
@@ -538,9 +542,9 @@ static void common_params_fit_impl(
         (fit_moe_cache_env == nullptr || atoi(fit_moe_cache_env) != 0);
 
     // the user overrides come first in every placement written below: the first matching pattern wins
-    // auto starts with no cache, so its accepted --cpu-moe is kept here too, as an explicit size keeps it
+    // auto starts with no cache, so its --cpu-moe is kept here too, as an explicit size keeps it
     std::vector<llama_model_tensor_buft_override> tbo_user;
-    if ((fit_moe_cache || user_cpu_moe) && mparams->tensor_buft_overrides) {
+    if ((fit_moe_cache || keep_cpu_moe) && mparams->tensor_buft_overrides) {
         for (const llama_model_tensor_buft_override * tbo = mparams->tensor_buft_overrides; tbo->pattern != nullptr; tbo++) {
             tbo_user.push_back(*tbo);
         }
