@@ -56,7 +56,8 @@ struct llama_mmap {
     size_t size() const;
     void * addr() const;
 
-    void unmap_fragment(size_t first, size_t last);
+    // returns the bytes actually unmapped (whole pages; 0 where unmapping is a no-op)
+    size_t unmap_fragment(size_t first, size_t last);
 
     static const bool SUPPORTED;
 

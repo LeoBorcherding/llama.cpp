@@ -766,40 +766,44 @@ struct llama_mmap::impl {
         }
     }
 
-    void unmap_fragment(size_t first, size_t last) {
+    size_t unmap_fragment(size_t first, size_t last) {
         int page_size = sysconf(_SC_PAGESIZE);
         align_range(&first, &last, page_size);
         size_t len = last - first;
 
         if (len == 0) {
-            return;
+            return 0;
         }
 
         GGML_ASSERT(first % page_size == 0);
         GGML_ASSERT(last % page_size == 0);
         GGML_ASSERT(last > first);
 
-        void * next_page_start = (uint8_t *) addr + first;
-
-        if (munmap(next_page_start, len)) {
-            LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
-        }
-
+        // unmap only what is still mapped: a hole left by an earlier call may now hold someone else's mapping
+        size_t n_unmapped = 0;
         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
         for (const auto & frag : mapped_fragments) {
-            if (frag.first < first && frag.second > last) {
-                new_mapped_fragments.emplace_back(frag.first, first);
-                new_mapped_fragments.emplace_back(last, frag.second);
-            } else if (frag.first < first && frag.second > first) {
-                new_mapped_fragments.emplace_back(frag.first, first);
-            } else if (frag.first < last && frag.second > last) {
-                new_mapped_fragments.emplace_back(last, frag.second);
-            } else if (frag.first >= first && frag.second <= last) {
-            } else {
+            const size_t lo = std::max(frag.first, first);
+            const size_t hi = std::min(frag.second, last);
+            if (lo >= hi) {
                 new_mapped_fragments.push_back(frag);
+                continue;
+            }
+            if (munmap((uint8_t *) addr + lo, hi - lo) != 0) {
+                LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
+                new_mapped_fragments.push_back(frag);
+                continue;
+            }
+            n_unmapped += hi - lo;
+            if (frag.first < lo) {
+                new_mapped_fragments.emplace_back(frag.first, lo);
+            }
+            if (hi < frag.second) {
+                new_mapped_fragments.emplace_back(hi, frag.second);
             }
         }
         mapped_fragments = std::move(new_mapped_fragments);
+        return n_unmapped;
     }
 
     ~impl() {
@@ -861,9 +865,10 @@ struct llama_mmap::impl {
         }
     }
 
-    void unmap_fragment(size_t first, size_t last) {
+    size_t unmap_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
+        return 0;
     }
 
     ~impl() {
@@ -890,7 +895,7 @@ struct llama_mmap::impl {
         throw std::runtime_error("mmap not supported");
     }
 
-    void unmap_fragment(size_t first, size_t last) {
+    size_t unmap_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
 
@@ -909,7 +914,7 @@ llama_mmap::~llama_mmap() = default;
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
-void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+size_t llama_mmap::unmap_fragment(size_t first, size_t last) { return pimpl->unmap_fragment(first, last); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
