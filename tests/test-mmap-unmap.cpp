@@ -9,6 +9,7 @@
 #ifdef _WIN32
 static size_t page_size() { return 4096; }
 #else
+#include <sys/mman.h>
 #include <unistd.h>
 static size_t page_size() { return (size_t) sysconf(_SC_PAGESIZE); }
 #endif
@@ -51,6 +52,20 @@ int main() {
         expect("repeat",          map.unmap_fragment(10*pg + 5, 20*pg + 7), 0);
         expect("half overlap",    map.unmap_fragment(15*pg, 30*pg), 10*pg);
         expect("within one page", map.unmap_fragment(40*pg + 1, 41*pg - 1), 0);
+
+        // a hole may be reused by another mapping; unmapping the same range again must leave it alone
+        char * hole = (char *) map.addr() + 50*pg;
+        expect("hole", map.unmap_fragment(50*pg, 52*pg), 2*pg);
+        void * other = mmap(hole, 2*pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (other == MAP_FAILED) {
+            fprintf(stderr, "FAIL could not map into the hole\n");
+            n_fail++;
+        } else {
+            hole[0] = 42;
+            expect("hole reused", map.unmap_fragment(50*pg, 52*pg), 0);
+            expect("other mapping intact", (size_t) hole[0], 42); // segfaults if it was unmapped
+            munmap(other, 2*pg);
+        }
 #endif
     }
 

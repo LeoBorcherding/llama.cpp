@@ -779,34 +779,31 @@ struct llama_mmap::impl {
         GGML_ASSERT(last % page_size == 0);
         GGML_ASSERT(last > first);
 
-        void * next_page_start = (uint8_t *) addr + first;
-
-        const bool ok = munmap(next_page_start, len) == 0;
-        if (!ok) {
-            LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
-        }
-
-        // count only pages still mapped, so a range unmapped twice is not counted twice
+        // unmap only what is still mapped: a hole left by an earlier call may now hold someone else's mapping
         size_t n_unmapped = 0;
         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
         for (const auto & frag : mapped_fragments) {
-            if (frag.first < last && first < frag.second) {
-                n_unmapped += std::min(frag.second, last) - std::max(frag.first, first);
-            }
-            if (frag.first < first && frag.second > last) {
-                new_mapped_fragments.emplace_back(frag.first, first);
-                new_mapped_fragments.emplace_back(last, frag.second);
-            } else if (frag.first < first && frag.second > first) {
-                new_mapped_fragments.emplace_back(frag.first, first);
-            } else if (frag.first < last && frag.second > last) {
-                new_mapped_fragments.emplace_back(last, frag.second);
-            } else if (frag.first >= first && frag.second <= last) {
-            } else {
+            const size_t lo = std::max(frag.first, first);
+            const size_t hi = std::min(frag.second, last);
+            if (lo >= hi) {
                 new_mapped_fragments.push_back(frag);
+                continue;
+            }
+            if (munmap((uint8_t *) addr + lo, hi - lo) != 0) {
+                LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
+                new_mapped_fragments.push_back(frag);
+                continue;
+            }
+            n_unmapped += hi - lo;
+            if (frag.first < lo) {
+                new_mapped_fragments.emplace_back(frag.first, lo);
+            }
+            if (hi < frag.second) {
+                new_mapped_fragments.emplace_back(hi, frag.second);
             }
         }
         mapped_fragments = std::move(new_mapped_fragments);
-        return ok ? n_unmapped : 0;
+        return n_unmapped;
     }
 
     ~impl() {
