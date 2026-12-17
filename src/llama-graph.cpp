@@ -3265,6 +3265,23 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
+        if (bias && kq_mask && cparams.offload_kqv) {
+            // the layer device does not support the indexed bias: add the bias to the mask so FA stays on the device and does not go to the CPU
+            // a large dense bias (long prompt ubatch) stays on the CPU, so the compute buffer does not grow by GBs
+            ggml_backend_dev_t dev = model.dev_layer(il);
+            const int64_t n_dense = bias_idxs->ne[0]*bias_idxs->ne[1]*q->ne[2];
+            if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+                    n_dense*(int64_t) sizeof(float) <= 256ll*1024*1024 && !ggml_backend_dev_supports_op(dev, cur)) {
+                ggml_tensor * bias_dense = ggml_get_rows(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3)), bias_idxs);
+                bias_dense = ggml_reshape_4d(ctx0, bias_dense, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
+                bias_dense = ggml_cast(ctx0, ggml_permute(ctx0, bias_dense, 2, 0, 1, 3), kq_mask->type);
+                cb(bias_dense, "kq_bias", il);
+                ggml_flash_attn_ext_set_bias(cur, nullptr, nullptr);
+                cur->src[3] = ggml_add(ctx0, bias_dense, kq_mask);
+                cb(cur->src[3], "kq_mask_bias", il);
+            }
+        }
+
         if (v_mla) {
 #if 0
             // v_mla can be applied as a matrix-vector multiplication with broadcasting across dimension 3 == n_tokens.
