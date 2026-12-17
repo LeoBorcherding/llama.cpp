@@ -10,6 +10,7 @@
 #include "speculative.h"
 #include "server-common.h"
 
+#include <cmath>
 #include <sstream>
 
 //
@@ -1621,6 +1622,18 @@ std::string server_task_result_metrics::to_metrics() {
             "spec_decode_num_drafts_total",
             "Speculative: Total speculative decoding verification steps",
             (double) metrics.n_draft_verif_steps
+        }, {
+            "moe_cache_hits_total",
+            "MoE cache: Total experts found in the cache",
+            (double) metrics.n_moe_cache_hits
+        }, {
+            "moe_cache_misses_total",
+            "MoE cache: Total experts not found in the cache (uploaded or computed on the CPU)",
+            (double) metrics.n_moe_cache_misses
+        }, {
+            "moe_cache_uploaded_bytes_total",
+            "MoE cache: Total bytes uploaded to the cache",
+            (double) metrics.moe_cache_bytes
         },
     };
 
@@ -1654,7 +1667,13 @@ std::string server_task_result_metrics::to_metrics() {
         for (const auto & item : items) {
             prometheus << "# HELP llamacpp:" << item.name << " " << item.description << "\n"
                        << "# TYPE llamacpp:" << item.name << " " << type             << "\n"
-                       << "llamacpp:"        << item.name << " " << item.value       << "\n";
+                       << "llamacpp:"        << item.name << " ";
+            // whole counts print exactly: the stream's 6 digits turn the MoE byte and lookup totals into 1.43759e+11
+            if (item.value == std::floor(item.value) && std::fabs(item.value) < 9007199254740992.0) {
+                prometheus << (int64_t) item.value << "\n";
+            } else {
+                prometheus << item.value << "\n";
+            }
         }
     };
 
