@@ -11397,6 +11397,41 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
     }
 };
 
+// the same attention with the indexed bias gathered into the F16 mask (the graph fallback for a device without it)
+struct test_flash_attn_ext_bias_folded : public test_flash_attn_ext_bias_indexed {
+    using test_flash_attn_ext_bias_indexed::test_flash_attn_ext_bias_indexed;
+
+    std::string vars() override {
+        return test_flash_attn_ext_bias_indexed::vars() + ",folded=1";
+    }
+
+    double max_nmse_err() override {
+        return 5e-3; // the bias is rounded to F16 in the mask
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * ref = test_flash_attn_ext_bias_indexed::build_graph(ctx);
+        ggml_set_name(ref, "ref");
+
+        ggml_tensor * q         = ref->src[0];
+        ggml_tensor * bias      = ref->src[6];
+        ggml_tensor * bias_idxs = ref->src[7];
+
+        ggml_tensor * dense = ggml_get_rows(ctx, ggml_cont(ctx, ggml_permute(ctx, bias, 1, 0, 2, 3)), bias_idxs);
+        dense = ggml_reshape_4d(ctx, dense, q->ne[2], kv, nb, n_stream);
+        dense = ggml_cast(ctx, ggml_permute(ctx, dense, 2, 0, 1, 3), GGML_TYPE_F16);
+        ggml_tensor * m = ggml_add(ctx, dense, ref->src[3]);
+
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, ref->src[1], ref->src[2], m, ref->src[5], 1.0f/sqrtf(hs), 0.0f, logit_softcap);
+        ggml_flash_attn_ext_set_sinks(out, ref->src[4]);
+        ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_CROSS_ENTROPY_LOSS
 struct test_cross_entropy_loss : public test_case {
     const ggml_type type;
@@ -16224,6 +16259,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, 1, 1, 17, kv_rows, true, type));
             test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, 7, 2, 17, kv_rows, true, type));
+        }
+        if (!kv_rows) {
+            for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                for (int64_t nb : {1, 7}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_bias_folded(128, 2, 3, 768, nb, 2, 17, false, true, type));
+                    test_cases.emplace_back(new test_flash_attn_ext_bias_folded(128, 2, 3, 768, nb, 1, 17, false, true, type, 0.0f, false, true));
+                }
+            }
         }
         for (int64_t nb : {1, 7}) {
             test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 700, nb, 2, 17, kv_rows));
