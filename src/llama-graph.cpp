@@ -3266,9 +3266,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
         if (bias && kq_mask && cparams.offload_kqv) {
-            // a layer device without the indexed bias would send the whole op to the CPU, which reads the full
-            // K/V cache every step; gather the bias into the mask instead and keep plain FA on the device.
-            // capped so a long prompt ubatch does not grow the compute buffer by GBs: those stay on the CPU
+            // the layer device does not support the indexed bias: add the bias to the mask so FA stays on the device and does not go to the CPU
+            // a large dense bias (long prompt ubatch) stays on the CPU, so the compute buffer does not grow by GBs
             ggml_backend_dev_t dev = model.dev_layer(il);
             const int64_t n_dense = bias_idxs->ne[0]*bias_idxs->ne[1]*q->ne[2];
             if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
