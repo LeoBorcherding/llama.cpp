@@ -230,7 +230,9 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
         anchors = g.build_norm(anchors, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
 
-    ggml_tensor * cur = ggml_reshape_3d(ctx0, anchors, n_embd, 1, n_blocks);
+    // the default anchors are a strided view (one row every block_drafts) once 2+ blocks are drafted, which reshape can't take
+    ggml_tensor * cur = ggml_is_contiguous(anchors) ? ggml_reshape_3d(ctx0, anchors, n_embd, 1, n_blocks)
+                                                    : ggml_cont_3d(ctx0, anchors, n_embd, 1, n_blocks);
     if (block_drafts > 1) {
         ggml_tensor * masks = ggml_view_3d(ctx0, model.dspark_mask_embd, n_embd, block_drafts - 1, 1,
                 model.dspark_mask_embd->nb[1], model.dspark_mask_embd->nb[2], 0);

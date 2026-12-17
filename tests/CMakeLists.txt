@@ -377,6 +377,8 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+# the DSpark anchor rows: a strided view of the block's embeddings, reshaped to one row per block
+llama_build_and_test(test-dspark-anchor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
