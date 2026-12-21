@@ -8,12 +8,23 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
 #include <future>
 #include <regex>
 #include <unordered_set>
+
+#if defined(_WIN32)
+#    define WIN32_LEAN_AND_MEAN
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#elif defined(__APPLE__)
+#    include <mach/mach.h>
+#endif
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -1730,6 +1741,105 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
+#if defined(__linux__)
+// first integer in a file, -1 when missing or not a number (cgroup v2 writes "max" for no limit)
+static int64_t llama_read_int64_file(const std::string & path) {
+    FILE * f = fopen(path.c_str(), "r");
+    if (f == nullptr) {
+        return -1;
+    }
+    int64_t v = -1;
+    if (fscanf(f, "%" SCNd64, &v) != 1) {
+        v = -1;
+    }
+    fclose(f);
+    return v;
+}
+#endif
+
+// RAM the OS can hand out without swapping, in bytes, -1 when unknown.
+// Linux: MemAvailable capped by the process's cgroup limits; Windows: available physical; macOS: free + inactive pages
+static int64_t llama_host_mem_available() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) {
+        return -1;
+    }
+    return (int64_t) status.ullAvailPhys;
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    vm_size_t page_size = 0;
+    if (host_page_size(mach_host_self(), &page_size) != KERN_SUCCESS ||
+        host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
+        return -1;
+    }
+    return (int64_t) (vm.free_count + vm.inactive_count) * (int64_t) page_size;
+#elif defined(__linux__)
+    int64_t avail = -1;
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (f != nullptr) {
+        char line[256];
+        int64_t kb = -1;
+        while (fgets(line, sizeof(line), f) != nullptr) {
+            if (sscanf(line, "MemAvailable: %" SCNd64 " kB", &kb) == 1) {
+                break;
+            }
+        }
+        fclose(f);
+        avail = kb < 0 ? -1 : kb * 1024;
+    }
+
+    // inside a container /proc/meminfo shows the host: walk the cgroup up to the root and keep the tightest limit
+    FILE * cg = fopen("/proc/self/cgroup", "r");
+    if (cg != nullptr) {
+        char line[4096];
+        while (fgets(line, sizeof(line), cg) != nullptr) {
+            std::string entry(line);
+            while (!entry.empty() && entry.back() == '\n') {
+                entry.pop_back();
+            }
+            const size_t c1 = entry.find(':');
+            const size_t c2 = c1 == std::string::npos ? std::string::npos : entry.find(':', c1 + 1);
+            if (c2 == std::string::npos) {
+                continue;
+            }
+            const std::string ctrls = entry.substr(c1 + 1, c2 - c1 - 1);
+            const bool v2 = entry.compare(0, c2, "0:") == 0 && ctrls.empty();
+            const bool v1 = ("," + ctrls + ",").find(",memory,") != std::string::npos;
+            if (!v2 && !v1) {
+                continue;
+            }
+            const std::string root   = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
+            const char *      f_max  = v2 ? "/memory.max"     : "/memory.limit_in_bytes";
+            const char *      f_used = v2 ? "/memory.current" : "/memory.usage_in_bytes";
+            std::string rel = entry.substr(c2 + 1);
+            while (true) {
+                const std::string dir = root + (rel == "/" ? "" : rel);
+                const int64_t lim  = llama_read_int64_file(dir + f_max);
+                const int64_t used = llama_read_int64_file(dir + f_used);
+                if (lim >= 0 && used >= 0) {
+                    const int64_t room = lim > used ? lim - used : 0;
+                    if (avail < 0 || room < avail) {
+                        avail = room;
+                    }
+                }
+                const size_t slash = rel.find_last_of('/');
+                if (rel.empty() || rel == "/" || slash == std::string::npos) {
+                    break;
+                }
+                rel = slash == 0 ? "/" : rel.substr(0, slash);
+            }
+        }
+        fclose(cg);
+    }
+    return avail;
+#else
+    return -1;
+#endif
+}
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         std::vector<ggml_backend_buffer_t> & bufs,
@@ -1755,20 +1865,48 @@ bool llama_model_loader::load_all_data(
         alignment = std::max(file->read_alignment(), alignment);
     }
 
+    // ROCm: copying straight from the mapping pins its pages, and when free RAM is below the weights hipMemcpyAsync hangs; pinned staging buffers avoid that
+    // LLAMA_LOAD_MMAP_STAGED: 0 = off, 1 = any device with host buffers and events, unset = ROCm only when available RAM < mapped device tensors + 2 GiB
+    int mmap_staged_mode = -1;
+    if (const char * mmap_staged_env = getenv("LLAMA_LOAD_MMAP_STAGED")) {
+        const std::string v = mmap_staged_env;
+        if (v == "0" || v == "off" || v == "false") {
+            mmap_staged_mode = 0;
+        } else if (v == "1" || v == "on" || v == "true") {
+            mmap_staged_mode = 1;
+        } else {
+            // load_all_data runs once per buffer context, warn once
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                LLAMA_LOG_WARN("%s: ignoring LLAMA_LOAD_MMAP_STAGED=%s, expected 0 or 1\n", __func__, mmap_staged_env);
+            }
+        }
+    }
+
     // Buffer size: balance between memory usage and I/O efficiency
-    const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024;
+    const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment
+                                              : (use_mmap ? 16 * 1024 * 1024 : 1 * 1024 * 1024);
 
     std::vector<ggml_backend_buffer_t> host_buffers;
     std::vector<ggml_backend_event_t> events;
     std::vector<void *> host_ptrs;
     size_t buffer_idx = 0; // buffer to use for async loads
+    ggml_backend_dev_t upload_dev = nullptr;
     ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
-        if (use_mmap || check_tensors) {
+        // mmap validates from the mapping, so only the file-read path needs async uploads off for check_tensors
+        if (use_mmap ? mmap_staged_mode == 0 : check_tensors) {
             return nullptr;
         }
-        // When not using mmaped io use async uploads from pinned memory to GPU memory.
-        // First determine if the backend supports the necessary features for async uploads.
-        auto * buf = bufs.empty() ? nullptr : bufs[0];
+        // Async uploads from pinned memory to GPU memory; with mmap bufs[0] is usually the mapping, so take a device default buffer
+        ggml_backend_buffer_t buf = nullptr;
+        for (auto * b : bufs) {
+            auto * bt = ggml_backend_buffer_get_type(b);
+            auto * bd = ggml_backend_buft_get_device(bt);
+            if (!use_mmap || (bd && bt == ggml_backend_dev_buffer_type(bd) && !ggml_backend_buft_is_host(bt))) {
+                buf = b;
+                break;
+            }
+        }
         if (!buf) {
             LLAMA_LOG_DEBUG("%s: no buffer found for async uploads\n", func);
             return nullptr;
@@ -1786,6 +1924,36 @@ bool llama_model_loader::load_all_data(
             LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
                 ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
             return nullptr;
+        }
+
+        if (use_mmap && mmap_staged_mode != 1) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            if (!reg || strcmp(ggml_backend_reg_name(reg), "ROCm") != 0) {
+                return nullptr;
+            }
+            size_t dev_bytes = 0;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                if (t->buffer != nullptr && !ggml_backend_buffer_is_host(t->buffer) && get_weight(ggml_get_name(t)) != nullptr) {
+                    dev_bytes += ggml_nbytes(t);
+                }
+            }
+            if (dev_bytes == 0) {
+                return nullptr;
+            }
+            // unknown available RAM stages: the safe path
+            const int64_t avail = llama_host_mem_available();
+            if (avail >= 0 && (size_t) avail >= dev_bytes + ((size_t) 2 << 30)) {
+                LLAMA_LOG_INFO("%s: %s: mapped device tensors %.2f GiB, available RAM %.2f GiB: direct uploads\n", func,
+                    ggml_backend_dev_name(dev), dev_bytes/1073741824.0, avail/1073741824.0);
+                return nullptr;
+            }
+            if (avail < 0) {
+                LLAMA_LOG_INFO("%s: %s: mapped device tensors %.2f GiB, available RAM unknown: staged uploads\n", func,
+                    ggml_backend_dev_name(dev), dev_bytes/1073741824.0);
+            } else {
+                LLAMA_LOG_INFO("%s: %s: mapped device tensors %.2f GiB, available RAM %.2f GiB: staged uploads\n", func,
+                    ggml_backend_dev_name(dev), dev_bytes/1073741824.0, avail/1073741824.0);
+            }
         }
 
         ggml_backend_dev_props props;
@@ -1833,8 +2001,33 @@ bool llama_model_loader::load_all_data(
             return nullptr;
         }
 
+        upload_dev = dev;
+        if (use_mmap) {
+            LLAMA_LOG_INFO("%s: uploading mapped tensors to %s through %zu pinned staging buffers of %zu MiB (set LLAMA_LOAD_MMAP_STAGED=0 to turn off)\n",
+                func, ggml_backend_dev_name(dev), n_buffers, buffer_size/1024/1024);
+        }
         return backend;
     }(__func__);
+
+    // also runs on cancellation and exceptions: the staging buffers are pinned RAM
+    auto free_upload_resources = [&]() {
+        for (auto * event : events) {
+            ggml_backend_event_synchronize(event);
+            ggml_backend_event_free(event);
+        }
+        events.clear();
+        for (auto * buf : host_buffers) {
+            ggml_backend_buffer_free(buf);
+        }
+        host_buffers.clear();
+        host_ptrs.clear();
+        ggml_backend_free(upload_backend);
+        upload_backend = nullptr;
+    };
+    struct upload_resources_guard {
+        decltype(free_upload_resources) & fn;
+        ~upload_resources_guard() { fn(); }
+    } upload_guard { free_upload_resources };
 
     if (upload_backend) {
         LLAMA_LOG_DEBUG("%s: using async uploads for device %s, buffer type %s, backend %s\n", __func__,
@@ -1915,7 +2108,19 @@ bool llama_model_loader::load_all_data(
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
-                ggml_backend_tensor_set(cur, data, 0, n_size);
+                if (upload_backend && cur->buffer != nullptr && !ggml_backend_buffer_is_host(cur->buffer) &&
+                        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cur->buffer)) == upload_dev) {
+                    for (size_t off = 0; off < n_size; off += buffer_size) {
+                        const size_t n = std::min(buffer_size, n_size - off);
+                        ggml_backend_event_synchronize(events[buffer_idx]);
+                        memcpy(host_ptrs[buffer_idx], data + off, n);
+                        ggml_backend_tensor_set_async(upload_backend, cur, host_ptrs[buffer_idx], off, n);
+                        ggml_backend_event_record(events[buffer_idx], upload_backend);
+                        buffer_idx = (buffer_idx + 1) % n_buffers;
+                    }
+                } else {
+                    ggml_backend_tensor_set(cur, data, 0, n_size);
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -2016,15 +2221,7 @@ bool llama_model_loader::load_all_data(
         size_done += n_size;
     }
 
-    // free temporary resources used for async uploads
-    for (auto * event : events) {
-        ggml_backend_event_synchronize(event);
-        ggml_backend_event_free(event);
-    }
-    for (auto * buf : host_buffers) {
-        ggml_backend_buffer_free(buf);
-    }
-    ggml_backend_free(upload_backend);
+    free_upload_resources();
 
     // check validation results
     bool validation_failed = false;
