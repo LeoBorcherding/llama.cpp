@@ -39,7 +39,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
@@ -1488,9 +1487,6 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
-    // views of host weights shared between layers, for the later layers (see llama_model_shared_host_views)
-    ggml_context_ptr ctx_shared_views;
-
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
 
@@ -1837,101 +1833,6 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
     vocab.load(ml, kv);
 }
 
-// Looped layers share weights: later users of a shared host weight get a view of it.
-// The scheduler keys the device copy of an offloaded host weight by tensor, so one tensor for all visits makes later visits read a stale copy and keeps all copies alive.
-// A view per visit gets its own short-lived copy.
-// Views keep the name (for LoRA lookup) and the buffer (for op placement).
-// Per-tensor state (Hadamard rotations, precision, weight scales) is copied to the views, and a view's scale is the view of the scale in the same layer.
-static void llama_model_shared_host_views(std::vector<llama_layer> & layers, ggml_context_ptr & ctx_views,
-        llama_hadamard_rotations & rot, llama_prec_policy & prec_policy,
-        llama_weight_scales & w_scales) {
-    static_assert(sizeof(llama_layer) % sizeof(ggml_tensor *) == 0, "llama_layer must hold only tensor pointers");
-    constexpr size_t n_ptr = sizeof(llama_layer) / sizeof(ggml_tensor *);
-
-    std::unordered_set<const ggml_tensor *> seen;
-    std::vector<ggml_tensor **> later;
-    for (auto & layer : layers) {
-        ggml_tensor ** w = reinterpret_cast<ggml_tensor **>(&layer);
-        for (size_t k = 0; k < n_ptr; ++k) {
-            if (w[k] != nullptr && !seen.insert(w[k]).second && w[k]->buffer != nullptr && ggml_backend_buffer_is_host(w[k]->buffer)) {
-                later.push_back(&w[k]);
-            }
-        }
-    }
-    if (later.empty()) {
-        return;
-    }
-
-    ggml_init_params params = {
-        /*.mem_size   =*/ 3 * later.size() * ggml_tensor_overhead(), // each view, and the views of its weight and input scales
-        /*.mem_buffer =*/ nullptr,
-        /*.no_alloc   =*/ true,
-    };
-    ctx_views.reset(ggml_init(params));
-    if (!ctx_views) {
-        throw std::runtime_error("failed to create the context for the shared weight views");
-    }
-
-    // copy the entry of w, if any, to its view (by value: inserting may rehash)
-    auto copy_state = [](auto & map, const ggml_tensor * w, const ggml_tensor * view) {
-        const auto it = map.find(w);
-        if (it != map.end()) {
-            auto value = it->second;
-            map.emplace(view, std::move(value));
-        }
-    };
-
-    // the views of each layer, by the weight they view
-    std::vector<std::unordered_map<const ggml_tensor *, ggml_tensor *>> layer_views(layers.size());
-    ggml_tensor ** const w0 = reinterpret_cast<ggml_tensor **>(layers.data());
-
-    auto make_view = [&](ggml_tensor * w) {
-        ggml_tensor * view = ggml_view_tensor(ctx_views.get(), w);
-        ggml_set_name(view, w->name);
-        if (w->data != nullptr) {
-            if (ggml_backend_view_init(view) != GGML_STATUS_SUCCESS) {
-                throw std::runtime_error(format("failed to create a view of %s", w->name));
-            }
-        } else {
-            // memory-fit pass: the weights have a dummy buffer and no data
-            view->buffer = w->buffer;
-        }
-        return view;
-    };
-
-    for (ggml_tensor ** pw : later) {
-        ggml_tensor * w    = *pw;
-        ggml_tensor * view = make_view(w);
-        copy_state(rot,                   w, view);
-        copy_state(prec_policy.prec_src1, w, view);
-        copy_state(prec_policy.prec_acc,  w, view);
-        layer_views[(pw - w0) / n_ptr].emplace(w, view);
-        *pw = view;
-    }
-
-    // the scales are not layer tensors: a host scale gets a view per layer too, so each visit gets its own copy of it
-    for (const auto & views : layer_views) {
-        std::unordered_map<const ggml_tensor *, ggml_tensor *> scale_views;
-        for (const auto & [w, view] : views) {
-            for (auto * map : { &w_scales.scale, &w_scales.input_scale }) {
-                const auto it = map->find(w);
-                if (it == map->end()) {
-                    continue;
-                }
-                ggml_tensor * scale = it->second;
-                if (scale->buffer != nullptr && ggml_backend_buffer_is_host(scale->buffer)) {
-                    ggml_tensor *& sv = scale_views[scale];
-                    if (sv == nullptr) {
-                        sv = make_view(scale);
-                    }
-                    scale = sv;
-                }
-                map->emplace(view, scale);
-            }
-        }
-    }
-}
-
 void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     // the reference computes the router in F32: https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/model.py#L565
     if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS || hparams.expert_router_f32) {
@@ -2267,7 +2168,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (ml.no_alloc) {
-        llama_model_shared_host_views(layers, pimpl->ctx_shared_views, hdmd.rot, prec_policy, w_scales);
         return true;
     }
 
@@ -2298,8 +2198,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
-
-    llama_model_shared_host_views(layers, pimpl->ctx_shared_views, hdmd.rot, prec_policy, w_scales);
 
     return true;
 }
