@@ -201,6 +201,9 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
     if (model.modality == MTMD_MODALITY_VISION) {
         const int sz = hparams.warmup_image_size;
         img.set_size({sz, sz}, false, false);
+        if (model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5) {
+            batch.entries.push_back(img);
+        }
         LOG_INF("%s: warmup with image size = %d x %d\n", __func__, sz, sz);
     } else if (model.modality == MTMD_MODALITY_GEN_AUDIO) {
         // TODO: improve this, move to per-model impl
@@ -218,6 +221,11 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
         LOG_INF("%s: warmup with audio size = %d\n", __func__, hparams.warmup_audio_size);
     }
     batch.entries.push_back(img);
+    // One logical Inkling vision patch always contains two adjacent temporal slices (including warmup reserve).
+    if (model.modality == MTMD_MODALITY_VISION &&
+            model.proj_type == PROJECTOR_TYPE_INKLING) {
+        batch.entries.push_back(img);
+    }
     return batch;
 }
 
@@ -640,6 +648,9 @@ static mtmd_log_mel_graph mtmd_log_mel_build(const mtmd_audio_mel_config & confi
     cur = ggml_add(ctx0,
             ggml_view_2d(ctx0, cur, n_fft_bins, n_frames, cur->nb[1], 0),
             ggml_view_2d(ctx0, cur, n_fft_bins, n_frames, cur->nb[1], n_fft_bins * ggml_element_size(cur)));
+    if (config.power_floor > 0.0f) {
+        cur = ggml_clamp(ctx0, cur, config.power_floor, FLT_MAX);
+    }
     if (config.use_magnitude) {
         cur = ggml_sqrt(ctx0, cur);
     }
@@ -1345,6 +1356,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 set_input_i32("pos_h", positions_h);
             } break;
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             {
                 const int grid_w = pos_w;            // image_size_width  / patch_size
                 const int grid_h = pos_h;            // image_size_height / patch_size
@@ -1399,13 +1411,16 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 }
                 set_input_attn_mask(sp_mask);
 
-                // pixel-shuffle gather (original order): f*f spatial neighbours grouped
-                std::vector<int32_t> dsp; dsp.reserve(n_tok);
-                for (int oy = 0; oy < grid_h / f; oy++)
-                    for (int ox = 0; ox < grid_w / f; ox++)
+                // pixel-shuffle gather (raster order, after optional video pf x pf average pool): f*f spatial neighbours grouped
+                const int pf = imgs.is_video ? hparams.video_pool_factor : 1;
+                const int pooled_w = grid_w / pf;
+                const int pooled_h = grid_h / pf;
+                std::vector<int32_t> dsp; dsp.reserve((size_t) pooled_w * pooled_h);
+                for (int oy = 0; oy < pooled_h / f; oy++)
+                    for (int ox = 0; ox < pooled_w / f; ox++)
                         for (int ry = 0; ry < f; ry++)
                             for (int rx = 0; rx < f; rx++)
-                                dsp.push_back((oy * f + ry) * grid_w + (ox * f + rx));
+                                dsp.push_back((oy * f + ry) * pooled_w + (ox * f + rx));
                 set_input_i32("muse_glimmer_ds_perm", dsp);
             } break;
         case PROJECTOR_TYPE_MINICPMV:
@@ -1868,6 +1883,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         case PROJECTOR_TYPE_PIXTRAL:
         case PROJECTOR_TYPE_KIMIVL:
         case PROJECTOR_TYPE_KIMIK25:
+        case PROJECTOR_TYPE_KIMIK3:
         case PROJECTOR_TYPE_KIMIK31:
         case PROJECTOR_TYPE_LIGHTONOCR:
             {
@@ -2284,6 +2300,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA3NV:
         case PROJECTOR_TYPE_IDEFICS3:
+        case PROJECTOR_TYPE_INKLING: // inp_raw is the only graph input
         case PROJECTOR_TYPE_COHERE2V:
         case PROJECTOR_TYPE_INTERNVL:
         case PROJECTOR_TYPE_NEMOTRON_V2_VL:
@@ -3078,7 +3095,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     if (embeddings != nullptr) {
         // sanity check (assuming that all images in batch have the same number of tokens, so we only check the first one)
         const int n_tokens_out = embeddings->ne[1];
-        const int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0]);
+        const int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0], imgs.is_video);
         if (n_tokens_out != expected_n_tokens_out) {
             LOG_ERR("%s: expected output %d tokens, got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
             GGML_ABORT("Invalid number of output tokens");

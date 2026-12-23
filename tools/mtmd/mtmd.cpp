@@ -1050,6 +1050,12 @@ struct mtmd_context {
         projector_type proj = ctx_v->model.proj_type;
 
         switch (proj) {
+            case PROJECTOR_TYPE_INKLING:
+                {
+                    // renderer opens each image part with <|content_image|>; block framing comes from the template
+                    img_beg = "<|content_image|>";
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_inkling>(models.v.get());
+                } break;
             case PROJECTOR_TYPE_MLP:
             case PROJECTOR_TYPE_MLP_NORM:
             case PROJECTOR_TYPE_LDP:
@@ -1155,9 +1161,12 @@ struct mtmd_context {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_inkling2v>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_MUSE_GLIMMER:
+            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                 {
                     img_beg = "<|image_start|>";
                     img_end = "<|image_end|>";
+                    vid_beg = "<|vid_start|>";
+                    vid_end = "<|vid_end|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_muse_glimmer>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_LFM3VL:
@@ -1274,6 +1283,7 @@ struct mtmd_context {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_KIMIK25:
+            case PROJECTOR_TYPE_KIMIK3:
                 {
                     // GLM-5.2-V reuses the Kimi-K2.5 vision encoder and projector, but marks
                     // images with its own tokens, so decide based on the text model vocab
@@ -1438,6 +1448,13 @@ struct mtmd_context {
 
         // set preprocessor
         switch (proj) {
+            case PROJECTOR_TYPE_INKLING:
+                {
+                    // <|content_audio_input|> ... <|audio_end|>, matching the renderer's audio framing
+                    aud_beg = "<|content_audio_input|>";
+                    aud_end = "<|audio_end|>";
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_inkling>(models.a.get());
+                } break;
             case PROJECTOR_TYPE_QWEN2A:
             case PROJECTOR_TYPE_QWEN25O:
                 {
@@ -1655,11 +1672,32 @@ private:
     }
 };
 
+// MTMD_GPU_OOM_CPU_FALLBACK=0: a projector whose weights do not fit on the GPU fails to load, as before
+static bool mtmd_gpu_oom_cpu_fallback_enabled() {
+    const char * env = getenv("MTMD_GPU_OOM_CPU_FALLBACK");
+    return env == nullptr || atoi(env) != 0;
+}
+
 mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         const struct llama_model * text_model,
         const struct mtmd_context_params ctx_params) {
     try {
         return new mtmd_context(mmproj_fname, text_model, ctx_params);
+    } catch (const mtmd_buffer_alloc_error & e) {
+        if (!ctx_params.use_gpu || !mtmd_gpu_oom_cpu_fallback_enabled()) {
+            LOG_ERR("%s: error: %s\n", __func__, e.what());
+            return nullptr;
+        }
+        // the GPU context was destroyed with the exception, so its buffers are free again
+        LOG_WRN("%s: %s; loading the projector on the CPU instead (MTMD_GPU_OOM_CPU_FALLBACK=0 to fail)\n", __func__, e.what());
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        return nullptr;
+    }
+    try {
+        mtmd_context_params cpu_params = ctx_params;
+        cpu_params.use_gpu = false;
+        return new mtmd_context(mmproj_fname, text_model, cpu_params);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return nullptr;
@@ -1812,7 +1850,7 @@ struct mtmd_tokenizer {
                             LOG_DBG("%s: lazy callback returned bitmap with dimensions %d x %d\n", __func__, out_bm->nx, out_bm->ny);
                         } else if (out_str) {
                             auto & ptr = text_from_lazy.emplace_back(out_str); // remember to free it later
-                            expanded.push_back({ptr, nullptr, parse_special});
+                            expanded.push_back({ptr, nullptr, parse_special || is_video});
                             LOG_DBG("%s: lazy callback returned text: %s\n", __func__, out_str);
                         }
                     } else if (res == -1) {
@@ -1953,7 +1991,13 @@ struct mtmd_tokenizer {
                 return 2;
             }
 
-            if (!ctx->img_beg.empty()) {
+            // MuseGlimmer wraps the whole video with <|vid_start|>...<|vid_end|> and separates groups with
+            // <|vid_frame_separator|> (no <|image_start|>/<|image_end|> around individual video frame pairs).
+            const bool is_video = bitmaps[0]->is_video_frame();
+            const bool is_glimmer = ctx->proj_type_v() == PROJECTOR_TYPE_MUSE_GLIMMER ||
+                                    ctx->proj_type_v() == PROJECTOR_TYPE_MUSE_GLIMMER_1_5;
+            const bool emit_img_markers = !(is_glimmer && is_video);
+            if (emit_img_markers && !ctx->img_beg.empty()) {
                 add_text(ctx->img_beg, true); // add image begin token
             }
             if (ctx->has_prompt_img_size) {
@@ -1988,6 +2032,7 @@ struct mtmd_tokenizer {
 
                 // move entries and grid dimensions to the "global" preproc_out
                 for (auto & entry : tmp_preproc_out.entries) {
+                    entry.is_video = bmp->is_video_frame(); // read by n_output_tokens* (video pooling)
                     preproc_out.entries.emplace_back(std::move(entry));
                 }
 
@@ -2111,23 +2156,35 @@ struct mtmd_tokenizer {
                 }
 
                 size_t n_tokens = 0;
-                for (auto & e : preproc_out.entries) {
-                    n_tokens += ctx->ctx_v->model.n_output_tokens(&e);
-                    if (ctx->ctx_v->model.n_temporal_merge() == 2) {
-                        // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
-                        break;
+                if (ctx->proj_type_v() == PROJECTOR_TYPE_INKLING) {
+                    GGML_ASSERT(preproc_out.entries.size() % 2 == 0);
+                    n_tokens = preproc_out.entries.size() / 2;
+                } else {
+                    for (auto & e : preproc_out.entries) {
+                        n_tokens += ctx->ctx_v->model.n_output_tokens(&e);
+                        if (ctx->ctx_v->model.n_temporal_merge() == 2) {
+                            // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
+                            break;
+                        }
                     }
                 }
 
                 mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
 
                 // [QWEN_VIDEO] improve this in the future
-                image_tokens->n_temporal_merge = ctx->ctx_v->model.n_temporal_merge();
+                // Inkling's pair is internal to each patch; it must not merge consecutive user bitmaps as video frames.
+                image_tokens->n_temporal_merge = ctx->proj_type_v() == PROJECTOR_TYPE_INKLING
+                    ? 2
+                    : ctx->ctx_v->model.n_temporal_merge();
 
                 if (mtmd_decode_use_mrope(ctx)) {
                     // for Qwen2VL, we need this information for M-RoPE decoding positions
                     image_tokens->nx = ctx->ctx_v->model.n_output_tokens_x(&preproc_out.entries[0]);
                     image_tokens->ny = ctx->ctx_v->model.n_output_tokens_y(&preproc_out.entries[0]);
+                } else if (ctx->proj_type_v() == PROJECTOR_TYPE_INKLING) {
+                    // n_tokens() multiplies 1x1 by the number of temporal groups.
+                    image_tokens->nx = 1;
+                    image_tokens->ny = 1;
                 } else {
                     // other models, we only need the total number of tokens
                     image_tokens->nx = n_tokens;
@@ -2150,7 +2207,7 @@ struct mtmd_tokenizer {
 
                 mtmd_image_f32_batch batch_f32;
                 batch_f32.is_audio = false;
-                batch_f32.is_video = bitmaps[0]->is_video_frame();
+                batch_f32.is_video = is_video;
                 batch_f32.entries = std::move(preproc_out.entries);
                 // do NOT use preproc_out from this point on, it's moved
 
@@ -2170,7 +2227,7 @@ struct mtmd_tokenizer {
                 cur.entries.emplace_back(std::move(chunk));
             }
 
-            if (!ctx->img_end.empty()) {
+            if (emit_img_markers && !ctx->img_end.empty()) {
                 add_text(ctx->img_end, true); // add image end token
             }
 
@@ -4844,6 +4901,17 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
         return cfg;
     }
 
+    if (tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
+        const int32_t max_frames = (preproc && preproc->get_video_max_frames() > 0)
+                                 ? preproc->get_video_max_frames() : 600;
+        int32_t n = (int32_t)((double) src_n_frames * (double) cfg.fps / (double) src_fps);
+        n = std::min(std::max(2, n), std::min(max_frames, src_n_frames));
+        n = std::max(2, (n / 2) * 2);
+        cfg.n_frames = n;
+        // Leave frame_width/height = 0 so ffmpeg emits raw RGB24 and preprocess_video_frame applies exact Lanczos
+        return cfg;
+    }
+
     int32_t n = (int32_t)((double) src_n_frames / src_fps * cfg.fps);
     n = std::clamp(n, 4, tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI ? 384 : 768);
     n = std::min(n, src_n_frames);
@@ -4867,6 +4935,10 @@ mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx,
             break;
         case PROJECTOR_TYPE_QWEN3VL:
             tmpl = MTMD_VIDEO_TEMPLATE_QWEN3VL;
+            break;
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            tmpl = MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER;
             break;
         default:
             break;

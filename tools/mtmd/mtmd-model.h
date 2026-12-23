@@ -11,6 +11,13 @@
 #include <unordered_set>
 #include <cstdint>
 #include <cmath>
+#include <stdexcept>
+#include <string>
+
+// a weight buffer of the projector could not be allocated (out of device memory): mtmd_init_from_file retries on the CPU
+struct mtmd_buffer_alloc_error : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 enum mtmd_modality {
     MTMD_MODALITY_VISION,
@@ -56,7 +63,8 @@ enum resize_algo {
     RESIZE_ALGO_BICUBIC,
     RESIZE_ALGO_LANCZOS,
 
-    RESIZE_ALGO_FLAG_TORCH = 1 << 8,
+    RESIZE_ALGO_FLAG_TORCH  = 1 << 8,
+    RESIZE_ALGO_FLAG_OPENCV = 1 << 9,
 };
 
 // Padding style for img_tool::resize
@@ -143,10 +151,14 @@ struct mtmd_hparams {
     int32_t downsample_query_side;
     int32_t downsample_window_side;
 
-    // Muse Glimmer vision (per-block sparse-window pattern, learned pos-emb, patch-temporal)
+    // Muse Glimmer vision (per-block sparse-window pattern, learned pos-emb, patch-temporal, video compression)
     // NOTE: these perhaps shouldn't have the architecture prefix
-    int32_t muse_glimmer_patch_temporal = 0;
-    int32_t muse_glimmer_sparse_factor  = 0;
+    int32_t muse_glimmer_patch_temporal          = 0;
+    int32_t muse_glimmer_sparse_factor           = 0;
+
+    int32_t video_pool_factor      = 1;
+    int32_t video_max_frame_tokens = 0;
+    int32_t video_max_frames       = 0;
 
     // audio
     int32_t n_mel_bins = 0; // whisper preprocessor
@@ -539,6 +551,11 @@ struct qf_block {
     ggml_tensor * qf_proj_post_norm_b = nullptr;
     ggml_tensor * qf_proj_img_pos     = nullptr; // Vision only
     std::vector<mtmd_layer> qf_proj_layers;
+};
+
+struct inkling_hmlp_layer {
+    ggml_tensor * linear_w = nullptr;
+    ggml_tensor * norm_w   = nullptr;
 };
 
 // pocket-tts SEANet stack, used in both directions:
@@ -1194,6 +1211,12 @@ struct mtmd_model {
     ggml_tensor * norm_embd_w = nullptr;
     ggml_tensor * norm_embd_b = nullptr;
 
+    // Inkling towers (neither uses standard transformer blocks).
+    std::vector<inkling_hmlp_layer> inkling_hmlp_layers;
+    ggml_tensor * inkling_hmlp_final_norm_w = nullptr;
+    ggml_tensor * inkling_dmel_embd_w        = nullptr;
+    ggml_tensor * inkling_dmel_final_norm_w  = nullptr;
+
     // "indexed" patch embedding norms
     ggml_tensor * patch_norm_1_w = nullptr;
     ggml_tensor * patch_norm_1_b = nullptr;
@@ -1599,12 +1622,12 @@ struct mtmd_model {
     // this should be equal to the embedding dimension of the text model
     int n_mmproj_embd() const;
 
-    int n_output_tokens(const mtmd_image_f32 * img) const;
+    int n_output_tokens(const mtmd_image_f32 * img, bool is_video = false) const;
 
     // for M-RoPE, this will be the number of token positions in X and Y directions
     // for other models, X will be the total number of tokens and Y will be 1
-    int n_output_tokens_x(const mtmd_image_f32 * img) const;
-    int n_output_tokens_y(const mtmd_image_f32 * img) const;
+    int n_output_tokens_x(const mtmd_image_f32 * img, bool is_video = false) const;
+    int n_output_tokens_y(const mtmd_image_f32 * img, bool is_video = false) const;
 
     // max number of output tokens per image, -1 if not dynamic size
     int image_max_tokens() const;
