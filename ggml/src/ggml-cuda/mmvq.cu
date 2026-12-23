@@ -449,6 +449,51 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #endif
 }
 
+// RDNA4 (R9700) MMVQ tuning for ncols_dst <= 8. 0 = not tuned, use the default.
+static constexpr __host__ __device__ int mmvq_rdna4_nwarps(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_MXFP4:
+            return 1;
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_IQ4_NL:
+            return 2;
+        case GGML_TYPE_Q6_K:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
+static constexpr __host__ __device__ int mmvq_rdna4_rows_per_block(ggml_type type, int ncols_dst) {
+    if (ncols_dst < 1 || ncols_dst > 8) {
+        return 0;
+    }
+    const int i = ncols_dst - 1;
+    switch (type) {
+        case GGML_TYPE_Q4_0:    { constexpr int r[8] = {2, 4, 4, 4, 4, 4, 4, 4}; return r[i]; }
+        case GGML_TYPE_Q5_0:    { constexpr int r[8] = {2, 4, 2, 4, 4, 4, 4, 4}; return r[i]; }
+        case GGML_TYPE_Q8_0:    { constexpr int r[8] = {1, 4, 4, 4, 4, 4, 4, 4}; return r[i]; }
+        case GGML_TYPE_Q2_K:    { constexpr int r[8] = {2, 4, 4, 4, 4, 4, 4, 2}; return r[i]; }
+        case GGML_TYPE_Q3_K:    { constexpr int r[8] = {2, 4, 4, 4, 4, 4, 4, 4}; return r[i]; }
+        case GGML_TYPE_Q4_K:    { constexpr int r[8] = {2, 4, 2, 2, 4, 1, 2, 2}; return r[i]; }
+        case GGML_TYPE_Q5_K:    { constexpr int r[8] = {2, 4, 1, 1, 2, 1, 1, 1}; return r[i]; }
+        case GGML_TYPE_Q6_K:    { constexpr int r[8] = {2, 4, 4, 4, 2, 4, 4, 4}; return r[i]; }
+        case GGML_TYPE_IQ2_XXS: { constexpr int r[8] = {2, 4, 2, 4, 4, 4, 4, 4}; return r[i]; }
+        case GGML_TYPE_IQ4_NL:  { constexpr int r[8] = {2, 4, 4, 4, 4, 1, 1, 1}; return r[i]; }
+        case GGML_TYPE_IQ4_XS:  { constexpr int r[8] = {1, 4, 2, 2, 4, 4, 4, 4}; return r[i]; }
+        case GGML_TYPE_MXFP4:   { constexpr int r[8] = {2, 4, 4, 4, 4, 4, 4, 4}; return r[i]; }
+        default:                return 0;
+    }
+}
+
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
     if (table_id == MMVQ_PARAMETERS_GENERIC) {
         switch (ncols_dst) {
@@ -483,22 +528,19 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         }
     }
     if (table_id == MMVQ_PARAMETERS_RDNA4) {
+        // One nwarps per type for every ncols_dst <= 8: a row's reduction order then doesn't
+        // depend on the batch size, so decode output stays the same as more sequences join.
+        if (ncols_dst <= 8) {
+            const int nwarps = mmvq_rdna4_nwarps(type);
+            if (nwarps > 0) {
+                return nwarps;
+            }
+        }
         // nwarps=8 benefits types with simple vec_dot on RDNA4 (ncols_dst=1).
-        // Types with complex vec_dot (Q3_K, IQ2_*, IQ3_*) regress due to register
-        // pressure and lookup table contention at higher thread counts.
         if (ncols_dst == 1) {
             switch (type) {
-                case GGML_TYPE_Q4_0:
                 case GGML_TYPE_Q4_1:
-                case GGML_TYPE_Q5_0:
                 case GGML_TYPE_Q5_1:
-                case GGML_TYPE_Q8_0:
-                case GGML_TYPE_Q2_K:
-                case GGML_TYPE_Q4_K:
-                case GGML_TYPE_Q5_K:
-                case GGML_TYPE_Q6_K:
-                case GGML_TYPE_IQ4_NL:
-                case GGML_TYPE_IQ4_XS:
                     return 8;
                 default:
                     return 1;
@@ -593,6 +635,9 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 }
 
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+    if (table_id == MMVQ_PARAMETERS_RDNA4 && !small_k && mmvq_rdna4_rows_per_block(type, ncols_dst) > 0) {
+        return mmvq_rdna4_rows_per_block(type, ncols_dst);
+    }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10) {
         switch (ncols_dst) {
             case 1:
