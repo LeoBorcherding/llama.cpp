@@ -823,6 +823,10 @@ llama_context::llama_context(
         }
 
         cparams.pipeline_parallel = pipeline_parallel;
+        if (getenv("GGML_TRACE_23735") != nullptr && atoi(getenv("GGML_TRACE_23735")) != 0) {
+            fprintf(stderr, "T23735 pipeline_parallel=%d n_devices=%zu split_mode=%d\n", (int) pipeline_parallel,
+                    (size_t) model.n_devices(), (int) model.split_mode());
+        }
 
         if (cparams.pipeline_parallel) {
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);

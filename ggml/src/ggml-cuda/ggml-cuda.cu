@@ -4715,15 +4715,30 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
     // so the scheduler re-reserves it and every later prompt ubatch (sync plus full re-plan each). The token count is the
     // largest MUL_MAT_ID batch, the routed experts the plan needs. GGML_CUDA_SHEXP_PLAN_ALL_BATCHES=1 plans every graph.
     static const bool all_batches = ggml_cuda_env_flag("GGML_CUDA_SHEXP_PLAN_ALL_BATCHES");
+    static const bool trace = ggml_cuda_env_flag("GGML_TRACE_23735");
+    int64_t trace_max_mmid = -1;
+    int trace_n_mmid = 0;
+    for (int i = 0; trace && i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op == GGML_OP_MUL_MAT_ID && n->src[2] != nullptr) {
+            trace_n_mmid++;
+            trace_max_mmid = std::max(trace_max_mmid, n->src[2]->ne[1]);
+        }
+    }
     if (!all_batches) {
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const ggml_tensor * n = cgraph->nodes[i];
             if (n->op == GGML_OP_MUL_MAT_ID && n->src[2] != nullptr &&
                     n->src[2]->ne[1] > std::max(MMVQ_MAX_BATCH_SIZE, MMVF_MAX_BATCH_SIZE)) {
+                if (trace) {
+                    fprintf(stderr, "T23735 shexp dev=%d nodes=%d n_mmid=%d max_mmid=%lld -> skip\n",
+                            cuda_ctx->device, cgraph->n_nodes, trace_n_mmid, (long long) trace_max_mmid);
+                }
                 return;
             }
         }
     }
+    int trace_planned = 0;
     ggml_tensor ** nodes = cgraph->nodes;
     for (int id = 3; id + 1 < cgraph->n_nodes; ++id) {
         ggml_tensor * d = nodes[id];
@@ -4777,6 +4792,7 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
         }
 
         const int n_shexp = id - s + 1;
+        trace_planned++;
         std::rotate(nodes + p + 1, nodes + s, nodes + id + 1);
         params->add_alloc_dep(params->user_data, x, nodes[id]);
         for (int j = p + 1; j <= p + n_shexp; ++j) {
@@ -4803,6 +4819,10 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
         }
 #endif
         ++id;
+    }
+    if (trace) {
+        fprintf(stderr, "T23735 shexp dev=%d nodes=%d n_mmid=%d max_mmid=%lld -> scan planned=%d\n",
+                cuda_ctx->device, cgraph->n_nodes, trace_n_mmid, (long long) trace_max_mmid, trace_planned);
     }
 }
 

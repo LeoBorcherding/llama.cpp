@@ -2141,12 +2141,30 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         },
     };
 
+    static const bool trace_23735 = getenv("GGML_TRACE_23735") != nullptr && atoi(getenv("GGML_TRACE_23735")) != 0;
+    if (trace_23735) {
+        fprintf(stderr, "T23735 split_graph nodes=%d leafs=%d n_splits=%d n_copies=%d cur_copy=%d\n",
+                graph->n_nodes, graph->n_leafs, sched->n_splits, sched->n_copies, sched->cur_copy);
+    }
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
 
         opt_state.backend_id = split->backend_id;
+        size_t trace_deps_before = 0;
+        for (const auto & it : opt_state.alloc_deps) {
+            trace_deps_before += it.second.size();
+        }
         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
+        if (trace_23735) {
+            size_t trace_deps_after = 0;
+            for (const auto & it : opt_state.alloc_deps) {
+                trace_deps_after += it.second.size();
+            }
+            fprintf(stderr, "T23735 split %d/%d backend=%s nodes=%d [%d,%d) inputs=%d deps_added=%zu\n",
+                    i, sched->n_splits, ggml_backend_name(sched->backends[split->backend_id]), split->graph.n_nodes,
+                    split->i_start, split->i_end, split->n_inputs, trace_deps_after - trace_deps_before);
+        }
     }
 
     for (int b = 0; b < sched->n_backends; b++) {
@@ -2404,6 +2422,11 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
     // allocate graph
     if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+        if (getenv("GGML_TRACE_23735") != nullptr && atoi(getenv("GGML_TRACE_23735")) != 0) {
+            fprintf(stderr, "T23735 REALLOC backend_ids_changed=%d graph_size=%d prev_graph_size=%d nodes=%d leafs=%d n_splits=%d\n",
+                    (int) backend_ids_changed, sched->graph_size, sched->prev_graph_size, sched->graph.n_nodes,
+                    sched->graph.n_leafs, sched->n_splits);
+        }
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
 #endif
@@ -3685,6 +3708,9 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
 }
 
 bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
+    if (getenv("GGML_TRACE_23735") != nullptr && atoi(getenv("GGML_TRACE_23735")) != 0) {
+        fprintf(stderr, "T23735 RESERVE nodes=%d\n", measure_graph->n_nodes);
+    }
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
 

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 
 static constexpr int gdn_conv_max_t = 8;
 static constexpr int gdn_conv_cols  = 128; // channels per block, one norm head
@@ -315,6 +316,21 @@ void ggml_cuda_gdn_conv_add_alloc_deps(const ggml_cgraph * cgraph, ggml_backend_
         const char * e = getenv("GGML_CUDA_GDN_CONV_DEPS_ALL_T");
         return e != nullptr && atoi(e) != 0;
     }();
+    static const bool trace = [] {
+        const char * e = getenv("GGML_TRACE_23735");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    int trace_matches = 0, trace_skipped = 0, trace_deps = 0;
+    int64_t trace_t = -1;
+    struct trace_out {
+        const bool & on; const ggml_cgraph * g; int & m, & s, & d; int64_t & t;
+        ~trace_out() {
+            if (on && m > 0) {
+                fprintf(stderr, "T23735 gdn nodes=%d matches=%d skipped=%d with_deps=%d T=%lld max_t=%d\n",
+                        g->n_nodes, m, s, d, (long long) t, (int) gdn_conv_max_t);
+            }
+        }
+    } trace_guard{trace, cgraph, trace_matches, trace_skipped, trace_deps, trace_t};
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         gdn_conv_match m;
         if (cgraph->nodes[i]->op != GGML_OP_CONCAT || !gdn_conv_find(cgraph, i, m)) {
@@ -323,9 +339,13 @@ void ggml_cuda_gdn_conv_add_alloc_deps(const ggml_cgraph * cgraph, ggml_backend_
         // the kernel takes at most gdn_conv_max_t new tokens (ggml_cuda_try_fuse_gdn_conv): a longer ubatch never fuses,
         // so keeping its state, xT and weights alive to the norm tail only grows the compute buffer
         const int64_t T = m.concat->ne[0] - (m.conv->src[1]->ne[0] - 1);
+        trace_matches++;
+        trace_t = T;
         if (!deps_all_t && T > gdn_conv_max_t) {
+            trace_skipped++;
             continue;
         }
+        trace_deps++;
         ggml_tensor * last = cgraph->nodes[m.i_last];
         // the weights too: under op offload they are allocator-owned copies
         for (ggml_tensor * src : { m.concat->src[0], m.concat->src[1], m.conv->src[1] }) {
